@@ -1,0 +1,32 @@
+name: iOS build
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate the Xcode project
+        run: xcodegen generate
+      - name: Build for the simulator (no signing)
+        run: |
+          set -o pipefail
+          xcodebuild -project MyGoodNote.xcodeproj -scheme MyGoodNote \
+            -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build 2>&1 | tee "$RUNNER_TEMP/build.log" | tail -n 40 \
+            || { grep -E "error:" "$RUNNER_TEMP/build.log" | sort -u | head -30 | while read -r l; do echo "::error title=xcodebuild::$(echo "$l" | cut -c1-900)"; done; exit 1; }
+      - name: Commit the generated project (main only)
+        if: github.ref == 'refs/heads/main'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f MyGoodNote.xcodeproj MyGoodNote/Info.plist
+          if git diff --cached --quiet; then echo "project unchanged"; else git commit -m "CI: generated Xcode project" && git push; fi

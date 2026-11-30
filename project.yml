@@ -1,0 +1,58 @@
+name: MyGoodNote
+options:
+  bundleIdPrefix: com.mrnoh99
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+targets:
+  MyGoodNote:
+    type: application
+    platform: iOS
+    sources:
+      - MyGoodNote
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mrnoh99.mygoodnote
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: MyGoodNote/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    info:
+      path: MyGoodNote/Info.plist
+      properties:
+        CFBundleDisplayName: MyGoodNote
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        NSMicrophoneUsageDescription: 받아쓰기로 말한 내용을 글로 옮기기 위해 마이크를 사용합니다.
+        NSSpeechRecognitionUsageDescription: 받아쓰기로 말한 내용을 글로 옮기기 위해 음성 인식을 사용합니다.
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: PDF
+            CFBundleTypeRole: Editor
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - com.adobe.pdf
+schemes:
+  MyGoodNote:
+    build:
+      targets:
+        MyGoodNote: all
