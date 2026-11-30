@@ -5,110 +5,463 @@ import UniformTypeIdentifiers
 @main
 struct MyGoodNoteApp: App {
     @StateObject private var library = Library()
-    @State private var open: NoteItem?
+    @StateObject private var ui = LibraryUI()
 
     var body: some Scene {
         WindowGroup {
-            LibraryView(open: $open)
+            RootView()
                 .environmentObject(library)
+                .environmentObject(ui)
+                .preferredColorScheme(.dark)
                 .onOpenURL { url in
                     // "Open in MyGoodNote" from Files, Mail, …
-                    if url.isFileURL, url.pathExtension.lowercased() == "pdf", let item = library.importPDF(url) { open = item }
+                    if url.isFileURL, url.pathExtension.lowercased() == "pdf", let item = library.importPDF(url) { ui.open(item, library) }
                 }
         }
     }
 }
 
-struct LibraryView: View {
+/// what the library screens share: the note on screen, a rename or a move in progress
+final class LibraryUI: ObservableObject {
+    @Published var openNote: NoteItem?
+    @Published var renaming: NoteItem?
+    @Published var newName = ""
+    @Published var moving: NoteItem?
+    @Published var message: String?
+
+    func open(_ n: NoteItem, _ lib: Library) { lib.opened(n); openNote = n }
+}
+
+enum LibTab: String, CaseIterable {
+    case documents = "문서", search = "검색", shared = "공유됨", favorites = "즐겨찾기"
+    var symbol: String {
+        switch self {
+        case .documents: return "square.grid.3x3.fill"
+        case .search: return "magnifyingglass"
+        case .shared: return "person.2.fill"
+        case .favorites: return "bookmark.fill"
+        }
+    }
+}
+
+let accent = Color(red: 0.2, green: 0.5, blue: 1)
+let backdrop = Color(red: 0.11, green: 0.11, blue: 0.12)
+let barFill = Color(white: 0.22)
+
+struct RootView: View {
     @EnvironmentObject var library: Library
-    @Binding var open: NoteItem?
+    @EnvironmentObject var ui: LibraryUI
+    @State private var tab: LibTab = .documents
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            backdrop.ignoresSafeArea()
+            Group {
+                switch tab {
+                case .documents: DocumentsTab()
+                case .search: SearchTab()
+                case .shared: SharedTab()
+                case .favorites: FavoritesTab()
+                }
+            }
+            tabBar
+        }
+        .alert("이름 바꾸기", isPresented: Binding(get: { ui.renaming != nil }, set: { if !$0 { ui.renaming = nil } })) {
+            TextField("이름", text: $ui.newName)
+            Button("바꾸기") { if let r = ui.renaming { library.rename(r, to: ui.newName) }; ui.renaming = nil }
+            Button("취소", role: .cancel) { ui.renaming = nil }
+        }
+        .alert(ui.message ?? "", isPresented: Binding(get: { ui.message != nil }, set: { if !$0 { ui.message = nil } })) { Button("확인") {} }
+        .sheet(item: $ui.moving) { n in MoveSheet(item: n) }
+        .fullScreenCover(item: $ui.openNote, onDismiss: { library.reload() }) { item in
+            NoteScreen(item: item) { ui.openNote = nil }.ignoresSafeArea()
+        }
+    }
+
+    /// GoodNotes' floating bar: 문서 · 검색 · 공유됨 · 즐겨찾기
+    private var tabBar: some View {
+        HStack(spacing: 0) {
+            ForEach(LibTab.allCases, id: \.self) { t in
+                Button { tab = t } label: {
+                    VStack(spacing: 3) {
+                        Image(systemName: t.symbol).font(.system(size: 22))
+                        Text(t.rawValue).font(.system(size: 12))
+                    }
+                    .foregroundStyle(tab == t ? accent : Color.white)
+                    .frame(width: 78, height: 50)
+                    .background(Capsule().fill(tab == t ? Color(white: 0.14) : .clear))
+                }
+            }
+        }
+        .padding(5)
+        .background(Capsule().fill(barFill).shadow(radius: 8))
+        .overlay(Capsule().stroke(Color(white: 0.3)))
+        .padding(.bottom, 10)
+    }
+}
+
+// MARK: shared pieces
+
+struct ScreenTitle: View {
+    let text: String
+    var body: some View { Text(text).font(.system(size: 40, weight: .bold)).foregroundStyle(.white) }
+}
+
+/// the pill GoodNotes puts at the top right
+struct TopPill<Content: View>: View {
+    @ViewBuilder var content: Content
+    var body: some View {
+        HStack(spacing: 22) { content }
+            .font(.system(size: 20)).foregroundStyle(.white)
+            .padding(.horizontal, 20).frame(height: 54)
+            .background(Capsule().fill(barFill))
+            .overlay(Capsule().stroke(Color(white: 0.3)))
+    }
+}
+
+/// a cover: a notebook's brown cover with its spine, or the first page of a PDF
+struct Cover: View {
+    @EnvironmentObject var library: Library
+    let item: NoteItem
+    var height: CGFloat = 200
+
+    var body: some View {
+        Group {
+            if item.isFolder {
+                Image(systemName: "folder.fill").resizable().scaledToFit().foregroundStyle(Color(red: 0.5, green: 0.6, blue: 0.78)).padding(height * 0.12)
+            } else if item.isNotebook {
+                ZStack(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 6).fill(Color(red: 0.71, green: 0.63, blue: 0.52))
+                    Rectangle().fill(Color(red: 0.22, green: 0.24, blue: 0.3)).frame(width: height * 0.05)
+                    VStack(spacing: 0) {
+                        Rectangle().fill(Color(red: 0.56, green: 0.49, blue: 0.4)).frame(height: 1).padding(.top, height * 0.27)
+                        Spacer()
+                        VStack(spacing: 4) { ForEach(0..<3) { _ in Rectangle().fill(Color(red: 0.62, green: 0.55, blue: 0.45)).frame(height: 1) } }
+                            .frame(width: height * 0.3).padding(.bottom, height * 0.12).frame(maxWidth: .infinity, alignment: .trailing).padding(.trailing, height * 0.08)
+                    }
+                    .padding(.leading, height * 0.07)
+                }
+                .aspectRatio(0.8, contentMode: .fit)
+            } else if let t = library.thumbnail(item) {
+                Image(uiImage: t).resizable().scaledToFit().clipShape(RoundedRectangle(cornerRadius: 5))
+            } else {
+                RoundedRectangle(cornerRadius: 5).fill(Color(white: 0.9)).aspectRatio(0.75, contentMode: .fit)
+            }
+        }
+        .frame(height: height)
+    }
+}
+
+/// what can be done with a note or a folder (a long press, the ⌄ button)
+struct ItemMenu: View {
+    @EnvironmentObject var library: Library
+    @EnvironmentObject var ui: LibraryUI
+    let item: NoteItem
+
+    var body: some View {
+        if !item.isFolder {
+            Button { library.toggleFavorite(item) } label: {
+                Label(library.favorites.contains(item.rel) ? "즐겨찾기 해제" : "즐겨찾기", systemImage: "star")
+            }
+            ShareLink(item: item.url) { Label("공유", systemImage: "square.and.arrow.up") }
+        }
+        Button { ui.newName = item.title; ui.renaming = item } label: { Label("이름 바꾸기", systemImage: "pencil") }
+        Button { ui.moving = item } label: { Label("이동", systemImage: "folder") }
+        Button(role: .destructive) { library.delete(item) } label: { Label("지우기", systemImage: "trash") }
+    }
+}
+
+struct CoverGrid: View {
+    @EnvironmentObject var library: Library
+    let items: [NoteItem]
+    let onTap: (NoteItem) -> Void
+    private let columns = [GridItem(.adaptive(minimum: 170), spacing: 24, alignment: .top)]
+
+    var body: some View {
+        LazyVGrid(columns: columns, spacing: 30) {
+            ForEach(items) { n in
+                Button { onTap(n) } label: {
+                    VStack(spacing: 8) {
+                        ZStack(alignment: .topTrailing) {
+                            Cover(item: n)
+                            if library.favorites.contains(n.rel) {
+                                Image(systemName: "star.fill").foregroundStyle(Color(red: 0.93, green: 0.35, blue: 0.33)).padding(8)
+                            }
+                        }
+                        Text(n.title).font(.system(size: 17, weight: .medium)).foregroundStyle(.white).lineLimit(2).multilineTextAlignment(.center)
+                    }
+                }
+                .buttonStyle(.plain)
+                .contextMenu { ItemMenu(item: n) }
+            }
+        }
+        .padding(.horizontal, 24)
+    }
+}
+
+// MARK: 문서
+
+struct DocumentsTab: View {
+    @EnvironmentObject var library: Library
+    @EnvironmentObject var ui: LibraryUI
+    @State private var path: [URL] = []
+    @State private var sort = 0 // 0 날짜, 1 이름, 2 유형
+    @State private var grid = false
     @State private var picking = false
     @State private var creating = false
+    @State private var naming = false
+    @State private var folderName = ""
+
+    private var dir: URL { path.last ?? Library.folder }
+
+    private var items: [NoteItem] {
+        _ = library.version
+        let all = library.contents(of: dir)
+        switch sort {
+        case 1: return all.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        case 2: return all.sorted { ($0.isFolder ? 0 : 1, $0.title) < ($1.isFolder ? 0 : 1, $1.title) }
+        default: return all.sorted { $0.modified > $1.modified }
+        }
+    }
+
+    private func tap(_ n: NoteItem) { if n.isFolder { path.append(n.url) } else { ui.open(n, library) } }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack {
+                    if !path.isEmpty {
+                        Button { path.removeLast() } label: { Image(systemName: "chevron.left").font(.system(size: 22, weight: .semibold)) }.padding(.trailing, 8)
+                    }
+                    ScreenTitle(text: path.last?.lastPathComponent ?? "문서")
+                    Spacer()
+                    TopPill {
+                        Button { picking = true } label: { Image(systemName: "square.and.arrow.down") }
+                        Button { folderName = ""; naming = true } label: { Image(systemName: "folder.badge.plus") }
+                    }
+                }
+                .padding(.top, 70)
+                HStack {
+                    Spacer()
+                    Picker("", selection: $sort) { Text("날짜").tag(0); Text("이름").tag(1); Text("유형").tag(2) }
+                        .pickerStyle(.segmented).frame(width: 330)
+                    Spacer()
+                }
+                .overlay(alignment: .trailing) {
+                    Button { grid.toggle() } label: {
+                        Image(systemName: grid ? "square.grid.2x2" : "list.bullet").font(.system(size: 20)).foregroundStyle(grid ? Color.white : accent)
+                            .frame(width: 44, height: 36)
+                    }
+                }
+                newRow
+                if grid {
+                    CoverGrid(items: items, onTap: tap).padding(.horizontal, -24)
+                } else {
+                    ForEach(items) { n in row(n) }
+                }
+                if items.isEmpty {
+                    Text("노트가 없습니다. 신규… 로 새 필기 노트를 만들거나 PDF를 가져오세요.").foregroundStyle(.secondary).padding(.top, 30)
+                }
+                Text("MyGoodNote — Developed by JaiSung NOH MD 2026").font(.caption2).foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(.vertical, 20)
+                Color.clear.frame(height: 80)
+            }
+            .padding(.horizontal, 24)
+        }
+        .fileImporter(isPresented: $picking, allowedContentTypes: [.pdf]) { result in
+            if case .success(let url) = result {
+                if let n = library.importPDF(url, into: dir) { ui.open(n, library) } else { ui.message = "PDF를 가져오지 못했습니다" }
+            }
+        }
+        .sheet(isPresented: $creating) { NewNoteSheet(dir: dir) }
+        .alert("새 폴더", isPresented: $naming) {
+            TextField("이름", text: $folderName)
+            Button("만들기") { library.newFolder(folderName, in: dir) }
+            Button("취소", role: .cancel) {}
+        }
+    }
+
+    private var newRow: some View {
+        Menu {
+            Button { creating = true } label: { Label("노트", systemImage: "square.and.pencil") }
+            Button { picking = true } label: { Label("PDF 가져오기", systemImage: "doc.badge.plus") }
+            Button { folderName = ""; naming = true } label: { Label("폴더", systemImage: "folder.badge.plus") }
+        } label: {
+            HStack(spacing: 16) {
+                Image(systemName: "plus").font(.system(size: 30, weight: .medium)).frame(width: 88, height: 104)
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(accent, style: StrokeStyle(lineWidth: 1.5, dash: [4, 4])))
+                Text("신규...").font(.system(size: 22))
+                Spacer()
+            }
+            .foregroundStyle(accent)
+        }
+    }
+
+    private func row(_ n: NoteItem) -> some View {
+        VStack(spacing: 0) {
+            Divider().overlay(Color(white: 0.25))
+            HStack(spacing: 16) {
+                Button { tap(n) } label: {
+                    HStack(spacing: 16) {
+                        Cover(item: n, height: 84).frame(width: 88)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(n.title).font(.system(size: 22)).foregroundStyle(accent).lineLimit(1)
+                            Text(n.modified.formatted(date: .numeric, time: .shortened)).font(.system(size: 16)).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+                }
+                .buttonStyle(.plain)
+                Menu { ItemMenu(item: n) } label: { Image(systemName: "chevron.down").font(.system(size: 20, weight: .medium)).frame(width: 44, height: 44) }
+                if !n.isFolder {
+                    Button { library.toggleFavorite(n) } label: {
+                        Image(systemName: library.favorites.contains(n.rel) ? "star.fill" : "star").font(.system(size: 22)).frame(width: 44, height: 44)
+                    }
+                }
+                if n.isFolder { Image(systemName: "chevron.right").font(.system(size: 18)).foregroundStyle(.secondary).frame(width: 44) }
+            }
+            .foregroundStyle(accent)
+            .padding(.vertical, 10)
+            .contextMenu { ItemMenu(item: n) }
+        }
+    }
+}
+
+// MARK: 검색
+
+struct SearchTab: View {
+    @EnvironmentObject var library: Library
+    @EnvironmentObject var ui: LibraryUI
+    @State private var query = ""
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                HStack {
+                    ScreenTitle(text: "검색")
+                    Spacer()
+                    HStack {
+                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                        TextField("검색", text: $query).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    }
+                    .padding(.horizontal, 16).frame(width: 400, height: 54)
+                    .background(Capsule().fill(barFill)).overlay(Capsule().stroke(Color(white: 0.3)))
+                }
+                .padding(.top, 70).padding(.horizontal, 24)
+                if query.trimmingCharacters(in: .whitespaces).isEmpty {
+                    HStack {
+                        Text("최근 열어본 문서").font(.system(size: 26, weight: .bold))
+                        Spacer()
+                        Button("지우기") { library.clearRecents() }.foregroundStyle(accent)
+                    }
+                    .padding(.horizontal, 28)
+                    CoverGrid(items: library.recentItems) { ui.open($0, library) }
+                } else {
+                    let found = library.allNotes().filter { $0.title.localizedCaseInsensitiveContains(query) }
+                    if found.isEmpty { Text("결과가 없습니다").foregroundStyle(.secondary).padding(.horizontal, 28) }
+                    CoverGrid(items: found) { ui.open($0, library) }
+                }
+                Color.clear.frame(height: 90)
+            }
+        }
+    }
+}
+
+// MARK: 공유됨
+
+struct SharedTab: View {
+    var body: some View {
+        VStack(alignment: .leading) {
+            ScreenTitle(text: "공유됨").padding(.top, 70).padding(.horizontal, 24)
+            Spacer()
+            VStack(spacing: 10) {
+                Image(systemName: "person.2").font(.system(size: 54)).foregroundStyle(.secondary)
+                Text("공유된 문서가 없습니다").font(.headline)
+                Text("공유 기능은 아직 지원하지 않습니다. 노트의 공유 버튼으로 PDF를 보낼 수 있습니다.").foregroundStyle(.secondary).multilineTextAlignment(.center)
+            }
+            .frame(maxWidth: .infinity)
+            Spacer()
+        }
+    }
+}
+
+// MARK: 즐겨찾기
+
+struct FavoritesTab: View {
+    @EnvironmentObject var library: Library
+    @EnvironmentObject var ui: LibraryUI
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                HStack { ScreenTitle(text: "즐겨찾기"); Spacer() }.padding(.top, 70).padding(.horizontal, 24)
+                let favs = library.favoriteItems
+                if favs.isEmpty { Text("별표(★)를 누른 노트가 여기에 모입니다").foregroundStyle(.secondary).padding(.horizontal, 28) }
+                CoverGrid(items: favs) { ui.open($0, library) }
+                Color.clear.frame(height: 90)
+            }
+        }
+    }
+}
+
+// MARK: 새 노트 · 이동
+
+struct NewNoteSheet: View {
+    @EnvironmentObject var library: Library
+    @EnvironmentObject var ui: LibraryUI
+    @Environment(\.dismiss) var dismiss
+    let dir: URL
     @State private var paper: Paper = .lined
     @State private var landscape = false
-    @State private var renaming: NoteItem?
-    @State private var newName = ""
-    @State private var message: String?
-
-    private let columns = [GridItem(.adaptive(minimum: 150), spacing: 18)]
+    @State private var name = ""
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                if library.items.isEmpty {
-                    VStack(spacing: 10) {
-                        Image(systemName: "applepencil.and.scribble").font(.system(size: 54)).foregroundStyle(.secondary)
-                        Text("노트가 없습니다").font(.headline)
-                        Text("＋ 로 새 필기 노트를 만들거나, PDF를 열어 쓰세요.").foregroundStyle(.secondary)
-                    }.padding(.top, 120)
-                }
-                LazyVGrid(columns: columns, spacing: 22) {
-                    ForEach(library.items) { item in
-                        Button { open = item } label: {
-                            VStack(spacing: 6) {
-                                ZStack {
-                                    Color(white: 0.94)
-                                    if let t = library.thumbnail(item) { Image(uiImage: t).resizable().scaledToFit() }
-                                }
-                                .frame(height: 200).clipShape(RoundedRectangle(cornerRadius: 8))
-                                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color(.separator)))
-                                Text(item.title).font(.subheadline).lineLimit(2).multilineTextAlignment(.center).foregroundStyle(.primary)
-                                Text(item.modified.formatted(date: .abbreviated, time: .shortened)).font(.caption2).foregroundStyle(.secondary)
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        .contextMenu {
-                            Button { newName = item.title; renaming = item } label: { Label("이름 바꾸기", systemImage: "pencil") }
-                            ShareLink(item: item.url) { Label("공유", systemImage: "square.and.arrow.up") }
-                            Button(role: .destructive) { library.delete(item) } label: { Label("지우기", systemImage: "trash") }
-                        }
-                    }
-                }
-                .padding(20)
-                Text("MyGoodNote — Developed by JaiSung NOH MD 2026\n필기 화면은 AllEditor의 PDF 필기 화면을 가져왔습니다.")
-                    .font(.caption2).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.vertical, 24)
+            Form {
+                TextField("이름 (비워 두면 Untitled Notebook)", text: $name)
+                Picker("종이", selection: $paper) { ForEach(Paper.allCases) { Text($0.label).tag($0) } }.pickerStyle(.inline)
+                Picker("방향", selection: $landscape) { Text("세로").tag(false); Text("가로").tag(true) }.pickerStyle(.segmented)
             }
-            .navigationTitle("MyGoodNote")
+            .navigationTitle("새 필기 노트")
             .toolbar {
-                ToolbarItemGroup(placement: .navigationBarTrailing) {
-                    Button { picking = true } label: { Label("PDF 열기", systemImage: "folder") }
-                    Button { creating = true } label: { Label("새 노트", systemImage: "plus") }
-                }
-            }
-            .fileImporter(isPresented: $picking, allowedContentTypes: [.pdf]) { result in
-                if case .success(let url) = result {
-                    if let item = library.importPDF(url) { open = item } else { message = "PDF를 가져오지 못했습니다" }
-                }
-            }
-            .sheet(isPresented: $creating) {
-                NavigationStack {
-                    Form {
-                        Picker("종이", selection: $paper) { ForEach(Paper.allCases) { Text($0.label).tag($0) } }.pickerStyle(.inline)
-                        Picker("방향", selection: $landscape) { Text("세로").tag(false); Text("가로").tag(true) }.pickerStyle(.segmented)
-                    }
-                    .navigationTitle("새 필기 노트")
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) { Button("취소") { creating = false } }
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("만들기") {
-                                creating = false
-                                if let item = library.newNotebook(paper: paper, landscape: landscape) { open = item }
-                            }
-                        }
+                ToolbarItem(placement: .cancellationAction) { Button("취소") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("만들기") {
+                        dismiss()
+                        if let n = library.newNotebook(paper: paper, landscape: landscape, in: dir, name: name) { ui.open(n, library) }
                     }
                 }
-                .presentationDetents([.medium])
             }
-            .alert("이름 바꾸기", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
-                TextField("이름", text: $newName)
-                Button("바꾸기") { if let r = renaming { library.rename(r, to: newName) }; renaming = nil }
-                Button("취소", role: .cancel) { renaming = nil }
+        }
+        .presentationDetents([.medium])
+    }
+}
+
+struct MoveSheet: View {
+    @EnvironmentObject var library: Library
+    @Environment(\.dismiss) var dismiss
+    let item: NoteItem
+
+    private var folders: [NoteItem] {
+        var out: [NoteItem] = []
+        func walk(_ d: URL) {
+            for i in library.contents(of: d) where i.isFolder && i.url != item.url { out.append(i); walk(i.url) }
+        }
+        walk(Library.folder)
+        return out
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Button { library.move(item, to: nil); dismiss() } label: { Label("문서", systemImage: "square.grid.3x3.fill") }
+                ForEach(folders) { f in
+                    Button { library.move(item, to: f.url); dismiss() } label: { Label(f.rel, systemImage: "folder") }
+                }
             }
-            .alert(message ?? "", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) { Button("확인") {} }
+            .navigationTitle("\(item.title) 이동")
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("취소") { dismiss() } } }
         }
-        .fullScreenCover(item: $open, onDismiss: { library.reload() }) { item in
-            NoteScreen(item: item) { open = nil }.ignoresSafeArea()
-        }
+        .presentationDetents([.medium])
     }
 }
 

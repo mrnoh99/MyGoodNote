@@ -1,76 +1,168 @@
 import PDFKit
 import SwiftUI
 
-/// the notes: the PDF files in the app's Documents folder (shown in the Files app too)
+/// a note (a PDF) or a folder in the app's Documents folder (shown in the Files app too)
 struct NoteItem: Identifiable, Hashable {
     let url: URL
     let modified: Date
     let size: Int
+    var isFolder = false
+    /// made by 새 노트: shown with a notebook cover, as GoodNotes does
+    var isNotebook = false
     var id: URL { url }
-    var title: String { url.deletingPathExtension().lastPathComponent }
+    var title: String { isFolder ? url.lastPathComponent : url.deletingPathExtension().lastPathComponent }
+    /// the path below the Documents folder: how favorites and recents remember it
+    var rel: String { Library.rel(url) }
 }
 
 final class Library: ObservableObject {
-    @Published var items: [NoteItem] = []
+    @Published var favorites: Set<String> = []
+    @Published var recents: [String] = []
+    /// bumped when the files change, so the views read the folder again
+    @Published var version = 0
     private let thumbs = NSCache<NSURL, UIImage>()
+    private let defaults = UserDefaults.standard
+    private var notebooks: Set<String> = []
 
     static var folder: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     }
 
-    init() { reload() }
+    static func rel(_ url: URL) -> String {
+        let base = folder.standardizedFileURL.path
+        let p = url.standardizedFileURL.path
+        return p.hasPrefix(base + "/") ? String(p.dropFirst(base.count + 1)) : url.lastPathComponent
+    }
 
-    func reload() {
-        let fm = FileManager.default
-        let urls = (try? fm.contentsOfDirectory(at: Library.folder, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey])) ?? []
-        items = urls.filter { $0.pathExtension.lowercased() == "pdf" }.map { u in
-            let v = try? u.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
-            return NoteItem(url: u, modified: v?.contentModificationDate ?? .distantPast, size: v?.fileSize ?? 0)
-        }.sorted { $0.modified > $1.modified }
+    init() {
+        favorites = Set(defaults.stringArray(forKey: "favorites") ?? [])
+        recents = defaults.stringArray(forKey: "recents") ?? []
+        notebooks = Set(defaults.stringArray(forKey: "notebooks") ?? [])
+    }
+
+    private func save() {
+        defaults.set(Array(favorites), forKey: "favorites")
+        defaults.set(recents, forKey: "recents")
+        defaults.set(Array(notebooks), forKey: "notebooks")
+    }
+
+    func reload() { version += 1 }
+
+    private func item(_ u: URL) -> NoteItem? {
+        let v = try? u.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey, .isDirectoryKey])
+        let dir = v?.isDirectory ?? false
+        guard dir || u.pathExtension.lowercased() == "pdf" else { return nil }
+        return NoteItem(url: u, modified: v?.contentModificationDate ?? .distantPast, size: v?.fileSize ?? 0, isFolder: dir,
+                        isNotebook: !dir && notebooks.contains(Library.rel(u)))
+    }
+
+    /// what is in a folder (the Documents folder when nil)
+    func contents(of dir: URL? = nil) -> [NoteItem] {
+        let d = dir ?? Library.folder
+        let urls = (try? FileManager.default.contentsOfDirectory(at: d, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey, .isDirectoryKey],
+                                                                  options: [.skipsHiddenFiles])) ?? []
+        return urls.compactMap(item)
+    }
+
+    /// every note, folders below folders included
+    func allNotes() -> [NoteItem] {
+        var out: [NoteItem] = []
+        func walk(_ d: URL) { for i in contents(of: d) { if i.isFolder { walk(i.url) } else { out.append(i) } } }
+        walk(Library.folder)
+        return out
+    }
+
+    func note(rel: String) -> NoteItem? {
+        let u = Library.folder.appendingPathComponent(rel)
+        return FileManager.default.fileExists(atPath: u.path) ? item(u) : nil
+    }
+
+    var favoriteItems: [NoteItem] { favorites.compactMap(note(rel:)).sorted { $0.modified > $1.modified } }
+    var recentItems: [NoteItem] { recents.compactMap(note(rel:)) }
+
+    func opened(_ n: NoteItem) {
+        recents.removeAll { $0 == n.rel }
+        recents.insert(n.rel, at: 0)
+        if recents.count > 20 { recents.removeLast(recents.count - 20) }
+        save()
+    }
+
+    func clearRecents() { recents = []; save() }
+
+    func toggleFavorite(_ n: NoteItem) {
+        if favorites.contains(n.rel) { favorites.remove(n.rel) } else { favorites.insert(n.rel) }
+        save()
     }
 
     /// a free name in the folder: "name.pdf", "name 2.pdf", …
-    private func freeURL(_ name: String) -> URL {
+    private func freeURL(_ name: String, in dir: URL, ext: String = "pdf") -> URL {
         let fm = FileManager.default
-        var u = Library.folder.appendingPathComponent(name + ".pdf")
-        var n = 2
-        while fm.fileExists(atPath: u.path) { u = Library.folder.appendingPathComponent("\(name) \(n).pdf"); n += 1 }
+        func make(_ n: String) -> URL { ext.isEmpty ? dir.appendingPathComponent(n) : dir.appendingPathComponent(n + "." + ext) }
+        var u = make(name)
+        var k = 2
+        while fm.fileExists(atPath: u.path) { u = make("\(name) \(k)"); k += 1 }
         return u
     }
 
-    func newNotebook(paper: Paper, landscape: Bool) -> NoteItem? {
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd HH.mm"
-        let u = freeURL("필기 노트 " + f.string(from: Date()))
-        do { try Notebook.make(paper: paper, landscape: landscape).write(to: u) } catch { return nil }
+    func newFolder(_ name: String, in dir: URL) {
+        let clean = name.replacingOccurrences(of: "/", with: "-").trimmingCharacters(in: .whitespaces)
+        guard !clean.isEmpty else { return }
+        try? FileManager.default.createDirectory(at: freeURL(clean, in: dir, ext: ""), withIntermediateDirectories: false)
         reload()
-        return items.first { $0.url == u }
+    }
+
+    func newNotebook(paper: Paper, landscape: Bool, in dir: URL, name: String? = nil) -> NoteItem? {
+        let u = freeURL(name?.isEmpty == false ? name! : "Untitled Notebook", in: dir)
+        do { try Notebook.make(paper: paper, landscape: landscape).write(to: u) } catch { return nil }
+        notebooks.insert(Library.rel(u)); save()
+        reload()
+        return item(u)
     }
 
     /// a picked or shared PDF copied into the folder
-    func importPDF(_ url: URL) -> NoteItem? {
+    func importPDF(_ url: URL, into dir: URL? = nil) -> NoteItem? {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        if url.deletingLastPathComponent().standardizedFileURL == Library.folder.standardizedFileURL { reload(); return items.first { $0.url.standardizedFileURL == url.standardizedFileURL } }
-        let dest = freeURL(url.deletingPathExtension().lastPathComponent)
+        let target = dir ?? Library.folder
+        let inside = url.standardizedFileURL.path.hasPrefix(Library.folder.standardizedFileURL.path + "/")
+        if inside { reload(); return item(url) }
+        let dest = freeURL(url.deletingPathExtension().lastPathComponent, in: target)
         do { try FileManager.default.copyItem(at: url, to: dest) } catch { return nil }
         reload()
-        return items.first { $0.url == dest }
+        return item(dest)
     }
 
-    func delete(_ item: NoteItem) {
-        try? FileManager.default.removeItem(at: item.url)
-        thumbs.removeObject(forKey: item.url as NSURL)
-        reload()
+    func delete(_ n: NoteItem) {
+        try? FileManager.default.removeItem(at: n.url)
+        thumbs.removeObject(forKey: n.url as NSURL)
+        favorites = favorites.filter { $0 != n.rel && !$0.hasPrefix(n.rel + "/") }
+        recents.removeAll { $0 == n.rel || $0.hasPrefix(n.rel + "/") }
+        notebooks.remove(n.rel)
+        save(); reload()
     }
 
-    func rename(_ item: NoteItem, to name: String) {
+    func rename(_ n: NoteItem, to name: String) {
         let clean = name.replacingOccurrences(of: "/", with: "-").trimmingCharacters(in: .whitespaces)
         guard !clean.isEmpty else { return }
-        let dest = Library.folder.appendingPathComponent(clean + ".pdf")
-        guard dest != item.url, !FileManager.default.fileExists(atPath: dest.path) else { return }
-        try? FileManager.default.moveItem(at: item.url, to: dest)
-        reload()
+        let dest = n.url.deletingLastPathComponent().appendingPathComponent(n.isFolder ? clean : clean + ".pdf")
+        guard dest != n.url, !FileManager.default.fileExists(atPath: dest.path) else { return }
+        try? FileManager.default.moveItem(at: n.url, to: dest)
+        let old = n.rel, new = Library.rel(dest)
+        func swap(_ s: String) -> String { s == old ? new : (s.hasPrefix(old + "/") ? new + s.dropFirst(old.count) : s) }
+        favorites = Set(favorites.map(swap)); recents = recents.map(swap); notebooks = Set(notebooks.map(swap))
+        save(); reload()
+    }
+
+    /// a note moved into a folder (nil: the Documents folder itself)
+    func move(_ n: NoteItem, to dir: URL?) {
+        let target = dir ?? Library.folder
+        guard target.standardizedFileURL != n.url.deletingLastPathComponent().standardizedFileURL, target.standardizedFileURL != n.url.standardizedFileURL else { return }
+        let dest = freeURL(n.title, in: target, ext: n.isFolder ? "" : "pdf")
+        try? FileManager.default.moveItem(at: n.url, to: dest)
+        let old = n.rel, new = Library.rel(dest)
+        func swap(_ s: String) -> String { s == old ? new : (s.hasPrefix(old + "/") ? new + s.dropFirst(old.count) : s) }
+        favorites = Set(favorites.map(swap)); recents = recents.map(swap); notebooks = Set(notebooks.map(swap))
+        save(); reload()
     }
 
     func thumbnail(_ item: NoteItem) -> UIImage? {
@@ -80,4 +172,6 @@ final class Library: ObservableObject {
         thumbs.setObject(t, forKey: item.url as NSURL)
         return t
     }
+
+    func forgetThumbnail(_ item: NoteItem) { thumbs.removeObject(forKey: item.url as NSURL) }
 }
