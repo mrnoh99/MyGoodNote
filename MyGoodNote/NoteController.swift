@@ -33,8 +33,24 @@ enum AEPdfNative {
 }
 
 @available(iOS 16.0, *)
-final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanvasViewDelegate, UIDocumentPickerDelegate, UIGestureRecognizerDelegate {
-    enum Tool { case pen, eraser, marker, lasso, select, text }
+final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanvasViewDelegate, UIDocumentPickerDelegate, UIGestureRecognizerDelegate, UIColorPickerViewControllerDelegate {
+    enum Tool { case pen, eraser, marker, lasso, select, text, laser }
+    /// the open notes shown as tabs under the title (the host keeps the list)
+    struct TabInfo { let id: URL; let title: String }
+    enum TabAction { case select(URL), close(URL), new }
+    var tabs: [TabInfo] = []
+    var activeTab: URL?
+    var onTab: ((TabAction) -> Void)?
+    private let tabStrip = UIScrollView()
+    private var tabHeight: NSLayoutConstraint?
+    private let tabRow = UIStackView()
+    // 확대 쓰기 창 and the laser pointer
+    private var zoomView: ZoomWritingView?
+    private lazy var pdfBottom: NSLayoutConstraint = pdfView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+    private var zoomPage: PDFPage?
+    private let zoomFrame = UIView()
+    private let laser = LaserView()
+    private let zoomButton = UIButton(configuration: .plain())
     private var inking: Bool { tool == .pen || tool == .eraser || tool == .marker || tool == .lasso }
     private let textTap = UITapGestureRecognizer()
     var doc: PDFDocument
@@ -86,8 +102,8 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
     private var penWidth: CGFloat = 2
     private var markerColor = UIColor(red: 1, green: 0.85, blue: 0.2, alpha: 1)
     private var markerWidth: CGFloat = 14
-    private let penColors: [UIColor] = [.black, UIColor(red: 0.86, green: 0.22, blue: 0.18, alpha: 1), UIColor(red: 0.16, green: 0.42, blue: 1, alpha: 1), UIColor(red: 0.13, green: 0.6, blue: 0.3, alpha: 1), UIColor(red: 1, green: 0.6, blue: 0, alpha: 1)]
-    private let markerColors: [UIColor] = [UIColor(red: 1, green: 0.85, blue: 0.2, alpha: 1), UIColor(red: 0.5, green: 0.9, blue: 0.4, alpha: 1), UIColor(red: 1, green: 0.5, blue: 0.75, alpha: 1), UIColor(red: 0.45, green: 0.8, blue: 1, alpha: 1)]
+    private var penColors: [UIColor] = [.black, UIColor(red: 0.86, green: 0.22, blue: 0.18, alpha: 1), UIColor(red: 0.16, green: 0.42, blue: 1, alpha: 1), UIColor(red: 0.13, green: 0.6, blue: 0.3, alpha: 1), UIColor(red: 1, green: 0.6, blue: 0, alpha: 1), UIColor(red: 0.1, green: 0.65, blue: 0.7, alpha: 1)]
+    private var markerColors: [UIColor] = [UIColor(red: 1, green: 0.85, blue: 0.2, alpha: 1), UIColor(red: 0.5, green: 0.9, blue: 0.4, alpha: 1), UIColor(red: 1, green: 0.5, blue: 0.75, alpha: 1), UIColor(red: 0.45, green: 0.8, blue: 1, alpha: 1)]
 
     init(doc: PDFDocument, path: String, title: String, coordinated: Bool) {
         self.doc = doc; self.path = path; self.titleText = title; self.coordinated = coordinated
@@ -113,7 +129,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
             pdfView.topAnchor.constraint(equalTo: top.bottomAnchor),
             pdfView.leadingAnchor.constraint(equalTo: thumbs.trailingAnchor),
             pdfView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            pdfView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            pdfBottom,
         ])
         pdfView.backgroundColor = UIColor(white: 0.16, alpha: 1)
         pdfView.pageOverlayViewProvider = self
@@ -140,8 +156,69 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         textTap.cancelsTouchesInView = false
         pdfView.addGestureRecognizer(textTap)
         NotificationCenter.default.addObserver(self, selector: #selector(appLeaving), name: UIApplication.didEnterBackgroundNotification, object: nil)
+        laser.translatesAutoresizingMaskIntoConstraints = false
+        laser.isHidden = true
+        view.addSubview(laser)
+        NSLayoutConstraint.activate([laser.topAnchor.constraint(equalTo: pdfView.topAnchor), laser.leadingAnchor.constraint(equalTo: pdfView.leadingAnchor),
+                                     laser.trailingAnchor.constraint(equalTo: pdfView.trailingAnchor), laser.bottomAnchor.constraint(equalTo: pdfView.bottomAnchor)])
+        zoomFrame.layer.borderColor = UIColor.systemBlue.cgColor
+        zoomFrame.layer.borderWidth = 2
+        zoomFrame.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.08)
+        zoomFrame.isUserInteractionEnabled = false
+        buildTabs()
         pageChanged()
         applyTool()
+    }
+
+    // MARK: the tabs of the open notes
+
+    private func buildTabs() {
+        tabStrip.showsHorizontalScrollIndicator = false
+        tabRow.axis = .horizontal
+        tabRow.distribution = .fillEqually
+        tabRow.translatesAutoresizingMaskIntoConstraints = false
+        tabStrip.addSubview(tabRow)
+        NSLayoutConstraint.activate([
+            tabRow.topAnchor.constraint(equalTo: tabStrip.contentLayoutGuide.topAnchor), tabRow.bottomAnchor.constraint(equalTo: tabStrip.contentLayoutGuide.bottomAnchor),
+            tabRow.leadingAnchor.constraint(equalTo: tabStrip.contentLayoutGuide.leadingAnchor), tabRow.trailingAnchor.constraint(equalTo: tabStrip.contentLayoutGuide.trailingAnchor),
+            tabRow.heightAnchor.constraint(equalTo: tabStrip.frameLayoutGuide.heightAnchor),
+            tabRow.widthAnchor.constraint(greaterThanOrEqualTo: tabStrip.frameLayoutGuide.widthAnchor),
+        ])
+        for t in tabs {
+            let active = t.id == activeTab
+            let cell = UIView()
+            cell.backgroundColor = active ? UIColor(white: 0.2, alpha: 1) : UIColor(white: 0.16, alpha: 1)
+            cell.widthAnchor.constraint(greaterThanOrEqualToConstant: 170).isActive = true
+            var cc = UIButton.Configuration.plain()
+            cc.image = UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .regular))
+            cc.baseForegroundColor = UIColor(white: 0.7, alpha: 1)
+            let close = UIButton(configuration: cc, primaryAction: UIAction { [weak self] _ in self?.tabAction(.close(t.id)) })
+            var tc = UIButton.Configuration.plain()
+            tc.title = t.title
+            tc.baseForegroundColor = active ? .white : UIColor(white: 0.75, alpha: 1)
+            tc.titleLineBreakMode = .byTruncatingMiddle
+            tc.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { a in var a = a; a.font = .systemFont(ofSize: 15); return a }
+            let title = UIButton(configuration: tc, primaryAction: UIAction { [weak self] _ in if !active { self?.tabAction(.select(t.id)) } })
+            for v in [close, title] { v.translatesAutoresizingMaskIntoConstraints = false; cell.addSubview(v) }
+            NSLayoutConstraint.activate([
+                close.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 4), close.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+                close.widthAnchor.constraint(equalToConstant: 36),
+                title.leadingAnchor.constraint(equalTo: close.trailingAnchor), title.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -36),
+                title.topAnchor.constraint(equalTo: cell.topAnchor), title.bottomAnchor.constraint(equalTo: cell.bottomAnchor),
+            ])
+            tabRow.addArrangedSubview(cell)
+        }
+        tabHeight?.constant = tabs.count > 1 ? 40 : 0
+        tabStrip.isHidden = tabs.count <= 1
+    }
+
+    /// a tab asked for: the note saved first
+    private func tabAction(_ a: TabAction) {
+        if listening { stopListening() }
+        save { [weak self] ok in
+            guard ok else { return }
+            self?.onTab?(a)
+        }
     }
 
     // MARK: the bars (GoodNotes' layout: navigation and document actions above, the tools under them)
@@ -167,7 +244,10 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         tools.translatesAutoresizingMaskIntoConstraints = false
         tools.backgroundColor = UIColor(white: 0.2, alpha: 1)
         toolsHeight = tools.heightAnchor.constraint(equalToConstant: 54)
-        top.addSubview(nav); top.addSubview(tools)
+        tabStrip.translatesAutoresizingMaskIntoConstraints = false
+        tabStrip.backgroundColor = UIColor(white: 0.16, alpha: 1)
+        tabHeight = tabStrip.heightAnchor.constraint(equalToConstant: 0)
+        top.addSubview(nav); top.addSubview(tabStrip); top.addSubview(tools)
         NSLayoutConstraint.activate([
             top.topAnchor.constraint(equalTo: view.topAnchor),
             top.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -176,7 +256,11 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
             nav.leadingAnchor.constraint(equalTo: top.safeAreaLayoutGuide.leadingAnchor, constant: 6),
             nav.trailingAnchor.constraint(equalTo: top.safeAreaLayoutGuide.trailingAnchor, constant: -6),
             nav.heightAnchor.constraint(equalToConstant: 50),
-            tools.topAnchor.constraint(equalTo: nav.bottomAnchor),
+            tabStrip.topAnchor.constraint(equalTo: nav.bottomAnchor),
+            tabStrip.leadingAnchor.constraint(equalTo: top.leadingAnchor),
+            tabStrip.trailingAnchor.constraint(equalTo: top.trailingAnchor),
+            tabHeight!,
+            tools.topAnchor.constraint(equalTo: tabStrip.bottomAnchor),
             tools.leadingAnchor.constraint(equalTo: top.leadingAnchor),
             tools.trailingAnchor.constraint(equalTo: top.trailingAnchor),
             toolsHeight!,
@@ -188,6 +272,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
             icon("square.grid.2x2", "페이지 목록", #selector(thumbsTapped)),
             icon("magnifyingglass", "검색", #selector(searchTapped)),
             icon("square.and.arrow.up", "공유", #selector(shareTapped)),
+            icon("mic", "받아쓰기", #selector(micTapped)),
         ])
         ribbonRedundant = []
         let write = icon("pencil.slash", "쓰기 끄기", #selector(writeTapped))
@@ -222,19 +307,49 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
             titleButton.leadingAnchor.constraint(greaterThanOrEqualTo: left.trailingAnchor, constant: 8),
             titleButton.trailingAnchor.constraint(lessThanOrEqualTo: right.leadingAnchor, constant: -8),
         ])
-        // the tools: pen, eraser, highlighter, lasso | the chosen tool's colors and widths
-        for (t, symbol, label) in [(Tool.pen, "pencil.tip", "펜"), (.eraser, "eraser", "지우개"), (.marker, "highlighter", "형광펜"), (.lasso, "lasso", "올가미"),
-                                   (.select, "character.cursor.ibeam", "글자 선택 (형광펜·밑줄·취소선)"), (.text, "textbox", "글상자")] {
+        // the tools, in GoodNotes' order: zoom window | pen, eraser, highlighter, shapes, lasso, text, text select, laser | colors, widths
+        func toolConfig(_ symbol: String) -> UIButton.Configuration {
             var c = UIButton.Configuration.plain()
             c.image = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 22, weight: .regular))
             c.baseForegroundColor = .white
             c.background.cornerRadius = 8
-            let b = UIButton(configuration: c, primaryAction: UIAction { [weak self] _ in self?.choose(t) })
+            return c
+        }
+        zoomButton.configuration = toolConfig("rectangle.and.pencil.and.ellipsis")
+        zoomButton.addTarget(self, action: #selector(zoomTapped), for: .touchUpInside)
+        zoomButton.accessibilityLabel = "확대 쓰기 창"
+        zoomButton.widthAnchor.constraint(equalToConstant: 50).isActive = true
+        toolRow.addArrangedSubview(zoomButton)
+        let zsep = UIView(); zsep.backgroundColor = UIColor(white: 0.4, alpha: 1)
+        zsep.widthAnchor.constraint(equalToConstant: 1).isActive = true
+        zsep.heightAnchor.constraint(equalToConstant: 26).isActive = true
+        toolRow.addArrangedSubview(zsep)
+        func addTool(_ t: Tool, _ symbol: String, _ label: String) {
+            let b = UIButton(configuration: toolConfig(symbol), primaryAction: UIAction { [weak self] _ in self?.choose(t) })
             b.accessibilityLabel = label
             b.widthAnchor.constraint(equalToConstant: 50).isActive = true
             toolButtons[t] = b
             toolRow.addArrangedSubview(b)
         }
+        addTool(.pen, "pencil.tip", "펜")
+        addTool(.eraser, "eraser", "지우개")
+        addTool(.marker, "highlighter", "형광펜")
+        let shapes = UIButton(configuration: toolConfig("square.on.triangle"))
+        shapes.accessibilityLabel = "도형"
+        shapes.menu = UIMenu(title: "도형", children: [
+            UIAction(title: "직선", image: UIImage(systemName: "line.diagonal")) { [weak self] _ in self?.insertShape(.line) },
+            UIAction(title: "화살표", image: UIImage(systemName: "arrow.right")) { [weak self] _ in self?.insertShape(.arrow) },
+            UIAction(title: "사각형", image: UIImage(systemName: "rectangle")) { [weak self] _ in self?.insertShape(.rect) },
+            UIAction(title: "원", image: UIImage(systemName: "circle")) { [weak self] _ in self?.insertShape(.ellipse) },
+            UIAction(title: "삼각형", image: UIImage(systemName: "triangle")) { [weak self] _ in self?.insertShape(.triangle) },
+        ])
+        shapes.showsMenuAsPrimaryAction = true
+        shapes.widthAnchor.constraint(equalToConstant: 50).isActive = true
+        toolRow.addArrangedSubview(shapes)
+        addTool(.lasso, "lasso", "올가미")
+        addTool(.text, "textbox", "글상자")
+        addTool(.select, "character.cursor.ibeam", "글자 선택 (형광펜·밑줄·취소선)")
+        addTool(.laser, "dot.radiowaves.left.and.right", "레이저 포인터")
         let sep = UIView(); sep.backgroundColor = UIColor(white: 0.4, alpha: 1)
         sep.widthAnchor.constraint(equalToConstant: 1).isActive = true
         sep.heightAnchor.constraint(equalToConstant: 26).isActive = true
@@ -297,6 +412,18 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
             b.heightAnchor.constraint(equalToConstant: 26).isActive = true
             optionRow.addArrangedSubview(b)
         }
+        var plus = UIButton.Configuration.plain()
+        plus.image = UIImage(systemName: "plus.circle", withConfiguration: UIImage.SymbolConfiguration(pointSize: 24, weight: .regular))
+        plus.baseForegroundColor = .systemBlue
+        let plusButton = UIButton(configuration: plus, primaryAction: UIAction { [weak self] _ in
+            guard let self else { return }
+            let picker = UIColorPickerViewController()
+            picker.selectedColor = self.tool == .marker ? self.markerColor : self.penColor
+            picker.supportsAlpha = false
+            picker.delegate = self
+            self.present(picker, animated: true)
+        })
+        optionRow.addArrangedSubview(plusButton)
         if tool == .text { return } // a text box takes the pen's color; its size is the text's
         let widths: [CGFloat] = tool == .pen ? [1, 2, 4] : [8, 14, 22]
         let now = tool == .pen ? penWidth : markerWidth
@@ -342,6 +469,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         case .lasso: return "lasso"
         case .select: return "select"
         case .text: return "text"
+        case .laser: return "laser"
         }
     }
 
@@ -512,7 +640,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         case .marker: return PKInkingTool(.pen, color: markerColor.withAlphaComponent(0.4), width: markerWidth)
         case .eraser: return PKEraserTool(.vector)
         case .lasso: return PKLassoTool()
-        case .select, .text: return PKInkingTool(.pen, color: penColor, width: penWidth * 1.6)
+        case .select, .text, .laser: return PKInkingTool(.pen, color: penColor, width: penWidth * 1.6)
         }
     }
 
@@ -522,6 +650,10 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         for c in canvases.values { c.tool = t; c.isUserInteractionEnabled = ink; c.drawingPolicy = pencilOnly ? .pencilOnly : .anyInput }
         pdfView.isInMarkupMode = ink // off: text can be selected
         textTap.isEnabled = writing && tool == .text
+        laser.isHidden = tool != .laser
+        zoomView?.canvas.tool = (tool == .marker) ? currentPKTool() : PKInkingTool(.pen, color: penColor, width: penWidth * 1.6)
+        zoomView?.canvas.drawingPolicy = pencilOnly ? .pencilOnly : .anyInput
+        zoomButton.configuration?.background.backgroundColor = zoomView != nil ? UIColor(white: 1, alpha: 0.2) : .clear
         for (k, b) in toolButtons {
             b.configuration?.background.backgroundColor = (k == tool && writing) ? UIColor(white: 1, alpha: 0.2) : .clear
             if k == .pen { b.configuration?.baseForegroundColor = penColor == .black ? .white : penColor }
@@ -532,12 +664,140 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         reportState()
     }
 
+    @objc private func micTapped() { toggleListening() }
+
+    // MARK: 확대 쓰기 창 (zoom window)
+
+    @objc private func zoomTapped() {
+        if zoomView != nil { closeZoom(); return }
+        guard let page = pdfView.currentPage else { return }
+        if !writing { writing = true }
+        if tool != .pen && tool != .marker { tool = .pen }
+        let z = ZoomWritingView()
+        z.translatesAutoresizingMaskIntoConstraints = false
+        zoomPage = page
+        z.pageBox = { [weak self] in
+            guard let self, let p = self.zoomPage else { return .zero }
+            return self.box(p)
+        }
+        z.inkProvider = { [weak self] in
+            guard let self, let p = self.zoomPage else { return PKDrawing() }
+            return self.canvases[ObjectIdentifier(p)]?.drawing ?? self.drawings[ObjectIdentifier(p)] ?? PKDrawing()
+        }
+        z.commit = { [weak self] strokes in if let self, let p = self.zoomPage { self.appendStrokes(strokes, to: p) } }
+        z.windowChanged = { [weak self] r in
+            guard let self, let p = self.zoomPage else { return }
+            self.zoomFrame.removeFromSuperview()
+            if let c = self.canvases[ObjectIdentifier(p)] { c.addSubview(self.zoomFrame); self.zoomFrame.frame = r }
+        }
+        z.onClose = { [weak self] in self?.closeZoom() }
+        view.addSubview(z)
+        pdfBottom.isActive = false
+        pdfBottom = pdfView.bottomAnchor.constraint(equalTo: z.topAnchor)
+        NSLayoutConstraint.activate([
+            z.leadingAnchor.constraint(equalTo: view.leadingAnchor), z.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            z.bottomAnchor.constraint(equalTo: view.bottomAnchor), z.heightAnchor.constraint(equalToConstant: 330), pdfBottom,
+        ])
+        zoomView = z
+        view.layoutIfNeeded()
+        z.start(on: page)
+        applyTool()
+    }
+
+    private func closeZoom() {
+        zoomFrame.removeFromSuperview()
+        zoomView?.removeFromSuperview()
+        zoomView = nil; zoomPage = nil
+        pdfBottom.isActive = false
+        pdfBottom = pdfView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+        pdfBottom.isActive = true
+        applyTool()
+    }
+
+    /// strokes added to a page's ink (as if drawn there)
+    private func appendStrokes(_ strokes: [PKStroke], to page: PDFPage) {
+        let id = ObjectIdentifier(page)
+        if let c = canvases[id] {
+            var d = c.drawing
+            d.strokes.append(contentsOf: strokes)
+            c.drawing = d
+            settled.insert(ObjectIdentifier(c))
+            inkDirty(c)
+        } else {
+            var d = drawings[id] ?? takeInk(of: page)
+            d.strokes.append(contentsOf: strokes)
+            drawings[id] = d
+            inkChanged.insert(id)
+            markDirty(structural: false)
+        }
+        zoomView?.refresh()
+    }
+
+    // MARK: shapes (a drawn shape in the pen's color, in the middle of the page; the lasso then moves and sizes it)
+
+    private enum Shape { case line, arrow, rect, ellipse, triangle }
+
+    private func insertShape(_ shape: Shape) {
+        guard let page = pdfView.currentPage else { return }
+        let b = box(page)
+        let w = min(240, b.width * 0.4), h = w * 0.7
+        let c = CGPoint(x: b.width / 2, y: b.height / 2)
+        let l = CGPoint(x: c.x - w / 2, y: c.y), r = CGPoint(x: c.x + w / 2, y: c.y)
+        var corners: [CGPoint]
+        switch shape {
+        case .line: corners = [l, r]
+        case .arrow: corners = [l, r, CGPoint(x: r.x - 18, y: r.y - 12), r, CGPoint(x: r.x - 18, y: r.y + 12)]
+        case .rect:
+            let a = CGPoint(x: c.x - w / 2, y: c.y - h / 2), z = CGPoint(x: c.x + w / 2, y: c.y + h / 2)
+            corners = [a, CGPoint(x: z.x, y: a.y), z, CGPoint(x: a.x, y: z.y), a]
+        case .triangle:
+            let top = CGPoint(x: c.x, y: c.y - h / 2), bl = CGPoint(x: c.x - w / 2, y: c.y + h / 2), br = CGPoint(x: c.x + w / 2, y: c.y + h / 2)
+            corners = [top, br, bl, top]
+        case .ellipse:
+            corners = (0...64).map { k in
+                let t = Double(k) / 64 * 2 * .pi
+                return CGPoint(x: c.x + CGFloat(cos(t)) * w / 2, y: c.y + CGFloat(sin(t)) * h / 2)
+            }
+        }
+        // many close points keep straight sides straight
+        var pts: [CGPoint] = []
+        for (n, q) in corners.enumerated() {
+            guard n > 0 else { pts.append(q); continue }
+            let p = corners[n - 1]
+            let steps = max(1, Int(hypot(q.x - p.x, q.y - p.y) / 3))
+            for k in 1...steps { let t = CGFloat(k) / CGFloat(steps); pts.append(CGPoint(x: p.x + (q.x - p.x) * t, y: p.y + (q.y - p.y) * t)) }
+        }
+        let width = max(1, penWidth * 1.6)
+        let points = pts.enumerated().map { (n, q) in
+            PKStrokePoint(location: q, timeOffset: TimeInterval(n) * 0.01, size: CGSize(width: width, height: width), opacity: 1, force: 1, azimuth: 0, altitude: .pi / 2)
+        }
+        let stroke = PKStroke(ink: PKInk(.pen, color: penColor), path: PKStrokePath(controlPoints: points, creationDate: Date()))
+        appendStrokes([stroke], to: page)
+        choose(.lasso)
+    }
+
+    // MARK: a color picked with the + button
+
+    func colorPickerViewController(_ viewController: UIColorPickerViewController, didSelect color: UIColor, continuously: Bool) {
+        if tool == .marker {
+            markerColor = color.withAlphaComponent(1)
+            if !continuously, !markerColors.contains(where: { $0.isEqual(markerColor) }) { markerColors.insert(markerColor, at: 0); markerColors.removeLast() }
+        } else {
+            penColor = color
+            if tool == .eraser || tool == .lasso || tool == .select || tool == .laser { tool = .pen }
+            if !continuously, !penColors.contains(where: { $0.isEqual(color) }) { penColors.insert(color, at: 0); penColors.removeLast() }
+        }
+        writing = true
+        applyTool()
+    }
+
     @objc private func noop() {}
 
     @objc private func pageChanged() {
         guard let page = pdfView.currentPage else { return }
         let i = doc.index(for: page)
         titleButton.configuration?.subtitle = "\(i + 1) / \(doc.pageCount)"
+        if let z = zoomView, zoomPage !== page { zoomFrame.removeFromSuperview(); zoomPage = page; z.start(on: page) }
         reportState()
     }
 
@@ -578,20 +838,22 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
             UIAction(title: "앞으로 옮기기", image: UIImage(systemName: "arrow.up.doc"), attributes: i == 0 ? .disabled : []) { [weak self] _ in self?.movePage(page, -1) },
             UIAction(title: "뒤로 옮기기", image: UIImage(systemName: "arrow.down.doc"), attributes: i + 1 >= doc.pageCount ? .disabled : []) { [weak self] _ in self?.movePage(page, 1) },
             UIAction(title: "다른 PDF 가져오기 (이 페이지 뒤)", image: UIImage(systemName: "doc.badge.arrow.up")) { [weak self] _ in self?.importPdf() },
+            UIAction(title: "개요에 페이지 추가", image: UIImage(systemName: "list.bullet.indent")) { [weak self] _ in self?.addBookmark() },
             UIAction(title: "페이지 지우기", image: UIImage(systemName: "xmark.circle.fill"), attributes: .destructive) { [weak self] _ in self?.deletePage(page) },
+            UIAction(title: "페이지를 휴지통으로 이동하기", image: UIImage(systemName: "trash"), attributes: .destructive) { [weak self] _ in self?.deletePage(page) },
         ])
         let tools = UIMenu(title: "도구", options: .displayInline, children: [
             UIAction(title: "목차", image: UIImage(systemName: "list.bullet.indent")) { [weak self] _ in self?.showOutline() },
             UIAction(title: "양식 칸 채우기", image: UIImage(systemName: "list.bullet.rectangle")) { [weak self] _ in self?.showForms() },
             UIAction(title: "서명", image: UIImage(systemName: "signature")) { [weak self] _ in self?.signTapped() },
-            UIAction(title: "페이지 순서 바꾸기", image: UIImage(systemName: "square.grid.3x3")) { [weak self] _ in self?.showOrganizer() },
+            UIAction(title: "문서 편집", image: UIImage(systemName: "slider.horizontal.3")) { [weak self] _ in self?.showOrganizer() },
         ])
         let settings = UIMenu(title: "설정", options: .displayInline, children: [
             UIMenu(title: "스크롤 방향", subtitle: pdfView.displayDirection == .vertical ? "세로" : "가로", image: UIImage(systemName: "arrow.up.and.down.and.arrow.left.and.right"), children: [
                 UIAction(title: "세로", state: pdfView.displayDirection == .vertical ? .on : .off) { [weak self] _ in self?.setDirection(.vertical) },
                 UIAction(title: "가로", state: pdfView.displayDirection == .horizontal ? .on : .off) { [weak self] _ in self?.setDirection(.horizontal) },
             ]),
-            UIAction(title: "펜슬로만 쓰기 (손가락은 넘기기)", image: UIImage(systemName: "applepencil"), state: pencilOnly ? .on : .off) { [weak self] _ in
+            UIAction(title: "스타일러스 및 손바닥 인식 방지", image: UIImage(systemName: "applepencil"), state: pencilOnly ? .on : .off) { [weak self] _ in
                 guard let self else { return }
                 self.pencilOnly.toggle(); self.applyTool()
             },

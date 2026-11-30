@@ -23,13 +23,35 @@ struct MyGoodNoteApp: App {
 
 /// what the library screens share: the note on screen, a rename or a move in progress
 final class LibraryUI: ObservableObject {
-    @Published var openNote: NoteItem?
+    /// the notes open as tabs, the one on screen, and whether the writing screen is up
+    @Published var tabs: [NoteItem] = []
+    @Published var active: NoteItem?
+    @Published var showEditor = false
     @Published var renaming: NoteItem?
     @Published var newName = ""
     @Published var moving: NoteItem?
     @Published var message: String?
 
-    func open(_ n: NoteItem, _ lib: Library) { lib.opened(n); openNote = n }
+    func open(_ n: NoteItem, _ lib: Library) {
+        lib.opened(n)
+        if !tabs.contains(where: { $0.url == n.url }) { tabs.append(n) }
+        active = n
+        showEditor = true
+    }
+
+    func closeTab(_ url: URL) {
+        guard let i = tabs.firstIndex(where: { $0.url == url }) else { return }
+        tabs.remove(at: i)
+        if active?.url == url {
+            active = tabs.isEmpty ? nil : tabs[min(i, tabs.count - 1)]
+            if active == nil { showEditor = false }
+        }
+    }
+
+    func select(_ url: URL) { if let n = tabs.first(where: { $0.url == url }) { active = n } }
+
+    /// a note that was renamed or deleted is no longer the tab's file
+    func forget(_ n: NoteItem) { tabs.removeAll { $0.url == n.url || $0.url.path.hasPrefix(n.url.path + "/") }; if let a = active, !tabs.contains(a) { active = tabs.first; if active == nil { showEditor = false } } }
 }
 
 enum LibTab: String, CaseIterable {
@@ -68,13 +90,17 @@ struct RootView: View {
         }
         .alert("이름 바꾸기", isPresented: Binding(get: { ui.renaming != nil }, set: { if !$0 { ui.renaming = nil } })) {
             TextField("이름", text: $ui.newName)
-            Button("바꾸기") { if let r = ui.renaming { library.rename(r, to: ui.newName) }; ui.renaming = nil }
+            Button("바꾸기") { if let r = ui.renaming { ui.forget(r); library.rename(r, to: ui.newName) }; ui.renaming = nil }
             Button("취소", role: .cancel) { ui.renaming = nil }
         }
         .alert(ui.message ?? "", isPresented: Binding(get: { ui.message != nil }, set: { if !$0 { ui.message = nil } })) { Button("확인") {} }
         .sheet(item: $ui.moving) { n in MoveSheet(item: n) }
-        .fullScreenCover(item: $ui.openNote, onDismiss: { library.reload() }) { item in
-            NoteScreen(item: item) { ui.openNote = nil }.ignoresSafeArea()
+        .fullScreenCover(isPresented: $ui.showEditor, onDismiss: { library.reload() }) {
+            if let item = ui.active {
+                NoteScreen(item: item, tabs: ui.tabs) { ui.showEditor = false }
+                    .id(item.url)
+                    .ignoresSafeArea()
+            }
         }
     }
 
@@ -167,7 +193,7 @@ struct ItemMenu: View {
         }
         Button { ui.newName = item.title; ui.renaming = item } label: { Label("이름 바꾸기", systemImage: "pencil") }
         Button { ui.moving = item } label: { Label("이동", systemImage: "folder") }
-        Button(role: .destructive) { library.delete(item) } label: { Label("지우기", systemImage: "trash") }
+        Button(role: .destructive) { ui.forget(item); library.delete(item) } label: { Label("지우기", systemImage: "trash") }
     }
 }
 
@@ -468,7 +494,9 @@ struct MoveSheet: View {
 /// the writing screen (NoteController) as a SwiftUI view
 struct NoteScreen: UIViewControllerRepresentable {
     let item: NoteItem
+    let tabs: [NoteItem]
     let onClose: () -> Void
+    @EnvironmentObject var ui: LibraryUI
 
     func makeUIViewController(context: Context) -> UIViewController {
         let url = item.url
@@ -484,6 +512,15 @@ struct NoteScreen: UIViewControllerRepresentable {
         }
         let vc = NoteController(doc: doc, path: url.path, title: item.title, coordinated: false)
         vc.onClose = onClose
+        vc.tabs = tabs.map { NoteController.TabInfo(id: $0.url, title: $0.title) }
+        vc.activeTab = url
+        vc.onTab = { [ui] action in
+            switch action {
+            case .select(let u): ui.select(u)
+            case .close(let u): ui.closeTab(u)
+            case .new: break
+            }
+        }
         return vc
     }
 

@@ -1,0 +1,187 @@
+import PDFKit
+import PencilKit
+import UIKit
+
+/// GoodNotes' 확대 쓰기 창: a strip under the page where the part of the page inside the blue frame is shown big.
+/// What is written there is put onto the page at the frame's size, then the strip shows the page again.
+final class ZoomWritingView: UIView, PKCanvasViewDelegate {
+    /// the frame on the page, in page points (y down, as the page's canvas)
+    private(set) var window = CGRect(x: 24, y: 60, width: 300, height: 80)
+    var page: PDFPage?
+    /// the page's box (crop box) and the page's ink as it is now
+    var pageBox: () -> CGRect = { .zero }
+    var inkProvider: () -> PKDrawing = { PKDrawing() }
+    /// strokes written here, already in page points
+    var commit: ([PKStroke]) -> Void = { _ in }
+    /// the frame moved: the page draws it
+    var windowChanged: (CGRect) -> Void = { _ in }
+    var onClose: () -> Void = {}
+
+    private let background = UIImageView()
+    let canvas = PKCanvasView()
+    private let bar = UIView()
+    private var margin: CGFloat = 24
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = UIColor(white: 0.11, alpha: 1)
+        bar.backgroundColor = UIColor(white: 0.13, alpha: 1)
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        background.translatesAutoresizingMaskIntoConstraints = false
+        background.contentMode = .scaleToFill
+        canvas.translatesAutoresizingMaskIntoConstraints = false
+        canvas.backgroundColor = .clear
+        canvas.isOpaque = false
+        canvas.isScrollEnabled = false
+        canvas.delegate = self
+        addSubview(bar); addSubview(background); addSubview(canvas)
+        NSLayoutConstraint.activate([
+            bar.topAnchor.constraint(equalTo: topAnchor), bar.leadingAnchor.constraint(equalTo: leadingAnchor),
+            bar.trailingAnchor.constraint(equalTo: trailingAnchor), bar.heightAnchor.constraint(equalToConstant: 46),
+            background.topAnchor.constraint(equalTo: bar.bottomAnchor), background.leadingAnchor.constraint(equalTo: leadingAnchor),
+            background.trailingAnchor.constraint(equalTo: trailingAnchor), background.bottomAnchor.constraint(equalTo: bottomAnchor),
+            canvas.topAnchor.constraint(equalTo: background.topAnchor), canvas.leadingAnchor.constraint(equalTo: background.leadingAnchor),
+            canvas.trailingAnchor.constraint(equalTo: background.trailingAnchor), canvas.bottomAnchor.constraint(equalTo: background.bottomAnchor),
+        ])
+        func button(_ symbol: String, _ action: @escaping () -> Void) -> UIButton {
+            var c = UIButton.Configuration.plain()
+            c.image = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .regular))
+            c.baseForegroundColor = .white
+            let b = UIButton(configuration: c, primaryAction: UIAction { _ in action() })
+            b.widthAnchor.constraint(equalToConstant: 48).isActive = true
+            return b
+        }
+        let left = UIStackView(arrangedSubviews: [button("increase.indent") { [weak self] in self?.shift(dx: 30) },
+                                                  button("decrease.indent") { [weak self] in self?.shift(dx: -30) }])
+        var closeConfig = UIButton.Configuration.plain()
+        closeConfig.image = UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .semibold))
+        closeConfig.baseForegroundColor = .systemRed
+        let close = UIButton(configuration: closeConfig, primaryAction: UIAction { [weak self] _ in self?.onClose() })
+        close.widthAnchor.constraint(equalToConstant: 48).isActive = true
+        let right = UIStackView(arrangedSubviews: [button("arrow.left.to.line") { [weak self] in self?.stepBack() },
+                                                   button("arrow.right.to.line") { [weak self] in self?.stepForward() },
+                                                   button("return") { [weak self] in self?.newLine() }, close])
+        for s in [left, right] { s.axis = .horizontal; s.spacing = 6; s.translatesAutoresizingMaskIntoConstraints = false; bar.addSubview(s) }
+        let grip = UIView(); grip.backgroundColor = UIColor(white: 0.85, alpha: 1); grip.layer.cornerRadius = 2.5
+        grip.translatesAutoresizingMaskIntoConstraints = false
+        bar.addSubview(grip)
+        NSLayoutConstraint.activate([
+            left.leadingAnchor.constraint(equalTo: bar.leadingAnchor, constant: 24), left.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+            right.trailingAnchor.constraint(equalTo: bar.trailingAnchor, constant: -24), right.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
+            grip.centerXAnchor.constraint(equalTo: bar.centerXAnchor), grip.topAnchor.constraint(equalTo: bar.topAnchor, constant: 10),
+            grip.widthAnchor.constraint(equalToConstant: 130), grip.heightAnchor.constraint(equalToConstant: 5),
+        ])
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if canvas.bounds.width > 0, abs(window.height - window.width * canvas.bounds.height / canvas.bounds.width) > 0.5 { fitWindow() }
+    }
+
+    /// the frame's height follows the strip's shape
+    private func fitWindow() {
+        guard canvas.bounds.width > 0 else { return }
+        window.size.height = window.width * canvas.bounds.height / canvas.bounds.width
+        refresh()
+    }
+
+    /// starts at the page's top left (or where the last line ended), half the page wide
+    func start(on page: PDFPage) {
+        self.page = page
+        let b = pageBox()
+        margin = max(12, b.width * 0.04)
+        let w = max(120, b.width * 0.5)
+        window = CGRect(x: margin, y: min(max(0, b.height * 0.06), max(0, b.height - 40)), width: w, height: w * 0.25)
+        fitWindow()
+        refresh()
+    }
+
+    func move(to r: CGRect) {
+        let b = pageBox()
+        var w = r
+        w.origin.x = max(0, min(w.origin.x, max(0, b.width - w.width)))
+        w.origin.y = max(0, min(w.origin.y, max(0, b.height - w.height)))
+        window = w
+        refresh()
+    }
+
+    private func shift(dx: CGFloat) { var w = window; w.origin.x += dx; margin += dx; move(to: w) }
+    private func stepForward() { var w = window; w.origin.x += w.width * 0.8; move(to: w) }
+    private func stepBack() { var w = window; w.origin.x -= w.width * 0.8; move(to: w) }
+    private func newLine() { var w = window; w.origin.x = margin; w.origin.y += w.height * 0.85; move(to: w) }
+
+    /// the page inside the frame, with its ink, as the strip's background
+    func refresh() {
+        windowChanged(window)
+        guard let page, canvas.bounds.width > 0, window.width > 0 else { return }
+        let size = canvas.bounds.size
+        let k = size.width / window.width
+        let box = pageBox()
+        let ink = inkProvider()
+        let image = UIGraphicsImageRenderer(size: size).image { ctx in
+            let g = ctx.cgContext
+            UIColor.white.setFill()
+            g.fill(CGRect(origin: .zero, size: size))
+            g.saveGState()
+            g.scaleBy(x: k, y: k)
+            g.translateBy(x: -window.minX, y: -window.minY)
+            // page points, y down → the PDF's y up
+            g.translateBy(x: 0, y: box.height)
+            g.scaleBy(x: 1, y: -1)
+            g.translateBy(x: -box.minX, y: -box.minY)
+            page.draw(with: .cropBox, to: g)
+            g.restoreGState()
+            ink.image(from: window, scale: max(1, k * UIScreen.main.scale)).draw(in: CGRect(origin: .zero, size: size))
+        }
+        background.image = image
+    }
+
+    // what is written here goes onto the page, smaller
+    func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {}
+
+    func canvasViewDidEndUsingTool(_ canvasView: PKCanvasView) {
+        let strokes = canvasView.drawing.strokes
+        guard !strokes.isEmpty, canvas.bounds.width > 0 else { return }
+        let k = window.width / canvas.bounds.width
+        let t = CGAffineTransform(scaleX: k, y: k).concatenating(CGAffineTransform(translationX: window.minX, y: window.minY))
+        var moved: [PKStroke] = []
+        var right: CGFloat = 0
+        for var s in strokes {
+            right = max(right, s.renderBounds.maxX)
+            s.transform = s.transform.concatenating(t)
+            moved.append(s)
+        }
+        canvasView.drawing = PKDrawing()
+        commit(moved)
+        // near the right edge: the frame goes on by itself, as GoodNotes' does
+        if right > canvas.bounds.width * 0.82 { var w = window; w.origin.x += w.width * 0.6; move(to: w) } else { refresh() }
+    }
+}
+
+/// the laser pointer: a red dot under the finger or the Pencil that fades behind it, nothing is written
+final class LaserView: UIView {
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isMultipleTouchEnabled = false
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func dot(at p: CGPoint, radius: CGFloat, fade: Double) {
+        let l = CAShapeLayer()
+        l.path = UIBezierPath(ovalIn: CGRect(x: -radius, y: -radius, width: radius * 2, height: radius * 2)).cgPath
+        l.position = p
+        l.fillColor = UIColor(red: 1, green: 0.1, blue: 0.1, alpha: 0.9).cgColor
+        l.shadowColor = UIColor.red.cgColor; l.shadowRadius = 6; l.shadowOpacity = 0.9; l.shadowOffset = .zero
+        layer.addSublayer(l)
+        let a = CABasicAnimation(keyPath: "opacity")
+        a.fromValue = 1; a.toValue = 0; a.duration = fade
+        a.isRemovedOnCompletion = false; a.fillMode = .forwards
+        l.add(a, forKey: "fade")
+        DispatchQueue.main.asyncAfter(deadline: .now() + fade) { l.removeFromSuperlayer() }
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) { if let t = touches.first { dot(at: t.location(in: self), radius: 9, fade: 0.8) } }
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) { if let t = touches.first { dot(at: t.location(in: self), radius: 9, fade: 0.8) } }
+}
