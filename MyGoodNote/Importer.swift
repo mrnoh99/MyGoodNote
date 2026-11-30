@@ -2,6 +2,8 @@ import CryptoKit
 import Foundation
 import PDFKit
 import SwiftUI
+import UniformTypeIdentifiers
+import ZIPFoundation
 
 /// 이름은 같은데 내용이 다른 두 파일: 같은 문서를 GoodNotes에서 다시 내보낸 것일 수 있어 사람이 고릅니다
 struct DupePair: Identifiable {
@@ -36,10 +38,39 @@ final class ImportModel: ObservableObject {
         start(library: library, release: { if scoped { folder.stopAccessingSecurityScopedResource() } }) { ImportModel.scan(folder) }
     }
 
+    /// PDF 파일과 압축 파일(.zip). 압축 파일은 임시 폴더에 풀어, 안의 PDF를 폴더 구조 그대로 가져옵니다.
     func run(files: [URL], library: Library) {
         let scopes = files.map { ($0, $0.startAccessingSecurityScopedResource()) }
-        start(library: library, release: { for (u, s) in scopes where s { u.stopAccessingSecurityScopedResource() } }) {
-            files.filter { $0.pathExtension.lowercased() == "pdf" }.map { ($0, $0.lastPathComponent) }
+        let work = FileManager.default.temporaryDirectory.appendingPathComponent("unzip-\(UUID().uuidString)")
+        start(library: library, release: {
+            for (u, s) in scopes where s { u.stopAccessingSecurityScopedResource() }
+            try? FileManager.default.removeItem(at: work)
+        }) { [weak self] in
+            var out: [(url: URL, rel: String)] = []
+            let fm = FileManager.default
+            for f in files {
+                let ext = f.pathExtension.lowercased()
+                if ext == "pdf" { out.append((url: f, rel: f.lastPathComponent)); continue }
+                guard ext == "zip" else { continue }
+                let name = f.deletingPathExtension().lastPathComponent
+                let dir = work.appendingPathComponent(UUID().uuidString)
+                DispatchQueue.main.async { self?.status = "압축 푸는 중… \(f.lastPathComponent)" }
+                do {
+                    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                    // 조정된 읽기: iCloud에서 아직 받지 않은 압축 파일은 이때 내려받습니다
+                    var coordError: NSError?
+                    var unzipError: Error?
+                    NSFileCoordinator().coordinate(readingItemAt: f, options: [], error: &coordError) { u in
+                        do { try fm.unzipItem(at: u, to: dir) } catch { unzipError = error }
+                    }
+                    if let e = coordError ?? unzipError { throw e }
+                } catch {
+                    DispatchQueue.main.async { self?.failed += 1 }
+                    continue
+                }
+                out += ImportModel.scan(dir).map { (url: $0.url, rel: name + "/" + $0.rel) }
+            }
+            return out
         }
     }
 
@@ -135,16 +166,17 @@ final class ImportModel: ObservableObject {
     static func scan(_ root: URL) -> [(url: URL, rel: String)] {
         var out: [(URL, String)] = []
         var seen = Set<String>()
-        let base = root.standardizedFileURL.path
+        let base = root.resolvingSymlinksInPath().path
         guard let e = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey], options: []) else { return [] }
         for case let u as URL in e {
             var real = u
             let name = u.lastPathComponent
+            if u.pathComponents.contains("__MACOSX") || (name.hasPrefix("._") && !name.hasSuffix(".icloud")) { continue } // macOS가 압축에 넣는 찌꺼기
             if name.hasPrefix("."), name.hasSuffix(".icloud") {
                 real = u.deletingLastPathComponent().appendingPathComponent(String(name.dropFirst().dropLast(".icloud".count)))
             }
             guard real.pathExtension.lowercased() == "pdf" else { continue }
-            let p = real.standardizedFileURL.path
+            let p = real.resolvingSymlinksInPath().path
             guard p.hasPrefix(base + "/"), seen.insert(p).inserted else { continue }
             out.append((real, String(p.dropFirst(base.count + 1))))
         }
@@ -197,7 +229,7 @@ struct ImportSheet: View {
                     Divider()
                     Text("GoodNotes에서 가져오기").font(.headline)
                     DisclosureGroup(isExpanded: $showHelp) { help } label: { Text("GoodNotes에서 PDF로 내보내는 방법").font(.subheadline.bold()) }
-                    Text("내보낸 PDF가 들어 있는 폴더를 고르면 하위 폴더 구조까지 그대로 가져옵니다. 내용이 완전히 같은 파일은 한 벌만 남기고, 원본 파일은 지우지 않습니다.")
+                    Text("내보낸 PDF가 들어 있는 폴더, 또는 PDF를 묶은 압축 파일(zip)을 고르면 하위 폴더 구조까지 그대로 가져옵니다. 내용이 완전히 같은 파일은 한 벌만 남기고, 원본 파일은 지우지 않습니다.")
                         .font(.subheadline).foregroundStyle(.secondary)
 
                     if model.running || model.finished {
@@ -214,10 +246,10 @@ struct ImportSheet: View {
                     }
                     .buttonStyle(.borderedProminent).controlSize(.large).disabled(model.running)
                     Button { pickingFiles = true } label: {
-                        Label("PDF 파일 골라서 가져오기", systemImage: "doc.badge.plus").frame(maxWidth: .infinity)
+                        Label("PDF · 압축 파일(zip) 골라서 가져오기", systemImage: "doc.zipper").frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered).controlSize(.large).disabled(model.running)
-                    .fileImporter(isPresented: $pickingFiles, allowedContentTypes: [.pdf], allowsMultipleSelection: true) { result in
+                    .fileImporter(isPresented: $pickingFiles, allowedContentTypes: [.pdf, .zip], allowsMultipleSelection: true) { result in
                         if case .success(let urls) = result { model.run(files: urls, library: library) }
                     }
                 }
@@ -242,9 +274,9 @@ struct ImportSheet: View {
             Text("방법 1 · 자동 백업 (문서가 많을 때 추천)").font(.footnote.bold())
             Text("GoodNotes 설정 → 자동 백업 → 켜기 → 백업 위치를 iCloud Drive로, 형식을 PDF로 고릅니다. 백업이 끝나면 iCloud Drive의 GoodNotes 폴더가 만들어지고, 노트북 폴더 구조가 그대로 유지됩니다. 여기서 그 폴더를 고르세요.")
             Text("방법 2 · 직접 내보내기").font(.footnote.bold())
-            Text("GoodNotes 문서 목록 → 선택 → 여러 문서를 고르고 → 내보내기 → PDF → 파일에 저장으로 iCloud Drive나 '나의 iPad'의 폴더에 둡니다. 여기서 그 폴더(또는 PDF 파일)를 고르세요.")
+            Text("GoodNotes 문서 목록 → 선택 → 여러 문서를 고르고 → 내보내기 → PDF → 파일에 저장으로 iCloud Drive나 '나의 iPad'의 폴더에 둡니다. 여기서 그 폴더(또는 PDF·zip 파일)를 고르세요. GoodNotes가 zip으로 묶어 내보냈다면 그 zip을 그대로 고르면 됩니다.")
             Text("알아 두세요").font(.footnote.bold())
-            Text("• GoodNotes에서 쓴 필기는 내보낼 때 쪽 그림에 합쳐져, 가져온 뒤에는 지우거나 옮길 수 없고 보이기만 합니다. 새로 쓰는 필기는 그대로 쓰고 지울 수 있습니다.\n• .goodnotes 파일은 GoodNotes 전용 형식이라 필기를 읽을 수 없어 가져오지 못합니다. 꼭 PDF로 내보내세요.\n• 같은 문서를 다시 내보내면 파일이 조금씩 달라 같은 파일로 인식되지 않습니다. 그런 것은 아래 '이름이 같은 파일' 목록에서 고르세요.")
+            Text("• GoodNotes에서 쓴 필기는 내보낼 때 쪽 그림에 합쳐져, 가져온 뒤에는 지우거나 옮길 수 없고 보이기만 합니다. 새로 쓰는 필기는 그대로 쓰고 지울 수 있습니다.\n• zip 안에 .goodnotes 파일만 들어 있으면 가져올 PDF가 없습니다. .goodnotes 파일은 GoodNotes 전용 형식이라 필기를 읽을 수 없어 가져오지 못합니다. 꼭 PDF로 내보내세요.\n• 같은 문서를 다시 내보내면 파일이 조금씩 달라 같은 파일로 인식되지 않습니다. 그런 것은 아래 '이름이 같은 파일' 목록에서 고르세요.")
         }
         .font(.footnote).foregroundStyle(.secondary)
         .padding(.top, 6)

@@ -11,10 +11,16 @@ settings:
     CURRENT_PROJECT_VERSION: "1"
     TARGETED_DEVICE_FAMILY: "1,2"
     ENABLE_USER_SCRIPT_SANDBOXING: NO
+packages:
+  ZIPFoundation:
+    url: https://github.com/weichsel/ZIPFoundation
+    from: 0.9.19
 targets:
   MyGoodNote:
     type: application
     platform: iOS
+    dependencies:
+      - package: ZIPFoundation
     sources:
       - MyGoodNote
     settings:
