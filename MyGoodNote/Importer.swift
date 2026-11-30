@@ -1,10 +1,23 @@
 import CryptoKit
 import Foundation
+import PDFKit
 import SwiftUI
 
-/// GoodNotes 4·5 에서 PDF로 내보낸 폴더를 라이브러리로 가져옵니다.
+/// 이름은 같은데 내용이 다른 두 파일: 같은 문서를 GoodNotes에서 다시 내보낸 것일 수 있어 사람이 고릅니다
+struct DupePair: Identifiable {
+    let id = UUID()
+    let title: String
+    let new: URL
+    let existing: URL
+    let newPages: Int
+    let existingPages: Int
+    let newSize: Int
+    let existingSize: Int
+}
+
+/// GoodNotes 4·5 에서 PDF로 내보낸 파일·폴더를 라이브러리로 가져옵니다.
 /// 폴더 구조는 그대로 두고, 내용이 완전히 같은 파일(SHA-256)은 한 벌만 남깁니다.
-/// 원본 폴더의 파일은 지우지 않습니다. 중복은 "복사하지 않는 것"으로만 처리합니다.
+/// 원본 파일은 지우지 않습니다. 완전히 같은 중복은 "복사하지 않는 것"으로만 처리합니다.
 final class ImportModel: ObservableObject {
     @Published var running = false
     @Published var finished = false
@@ -13,32 +26,43 @@ final class ImportModel: ObservableObject {
     @Published var copied = 0
     @Published var duplicates = 0
     @Published var failed = 0
-    /// 이름은 같지만 내용이 다른 파일: 사람이 확인해야 합니다
-    @Published var sameName: [String] = []
+    /// 이름은 같지만 내용이 다른 파일 쌍: 사람이 확인해야 합니다
+    @Published var pairs: [DupePair] = []
 
     static let folderName = "GoodNotes 가져옴"
 
-    func run(source: URL, library: Library) {
+    func run(folder: URL, library: Library) {
+        let scoped = folder.startAccessingSecurityScopedResource()
+        start(library: library, release: { if scoped { folder.stopAccessingSecurityScopedResource() } }) { ImportModel.scan(folder) }
+    }
+
+    func run(files: [URL], library: Library) {
+        let scopes = files.map { ($0, $0.startAccessingSecurityScopedResource()) }
+        start(library: library, release: { for (u, s) in scopes where s { u.stopAccessingSecurityScopedResource() } }) {
+            files.filter { $0.pathExtension.lowercased() == "pdf" }.map { ($0, $0.lastPathComponent) }
+        }
+    }
+
+    private func start(library: Library, release: @escaping () -> Void, list: @escaping () -> [(url: URL, rel: String)]) {
         guard !running else { return }
         running = true; finished = false
-        found = 0; copied = 0; duplicates = 0; failed = 0; sameName = []
+        found = 0; copied = 0; duplicates = 0; failed = 0; pairs = []
         status = "파일을 찾는 중…"
         let target = Library.folder.appendingPathComponent(ImportModel.folderName)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            let scoped = source.startAccessingSecurityScopedResource()
-            defer { if scoped { source.stopAccessingSecurityScopedResource() } }
-            let files = ImportModel.scan(source)
+            defer { release() }
+            let files = list()
             DispatchQueue.main.async { self.found = files.count }
 
-            // 이미 라이브러리에 있는 PDF의 해시 (같은 파일을 두 번 가져오지 않도록)
+            // 이미 라이브러리에 있는 PDF의 해시와 이름 (같은 파일을 두 번 가져오지 않도록)
             var byHash: [String: URL] = [:]
-            var hashOfName: [String: String] = [:]
+            var byName: [String: (hash: String, url: URL)] = [:]
             for n in library.allNotes() {
-                if let h = ImportModel.hash(n.url) {
-                    if byHash[h] == nil { byHash[h] = n.url }
-                    hashOfName[n.title.lowercased()] = hashOfName[n.title.lowercased()] ?? h
-                }
+                guard let h = ImportModel.hash(n.url) else { continue }
+                if byHash[h] == nil { byHash[h] = n.url }
+                let key = ImportModel.key(n.title)
+                if byName[key] == nil { byName[key] = (h, n.url) }
             }
             let fm = FileManager.default
             let tmpDir = fm.temporaryDirectory.appendingPathComponent("import-\(UUID().uuidString)")
@@ -73,9 +97,13 @@ final class ImportModel: ObservableObject {
                     try? fm.removeItem(at: tmp)
                     continue
                 }
-                let base = f.url.deletingPathExtension().lastPathComponent.lowercased()
-                if let other = hashOfName[base], other != h { DispatchQueue.main.async { self.sameName.append(f.rel) } }
-                hashOfName[base] = hashOfName[base] ?? h
+                let key = ImportModel.key(f.url.deletingPathExtension().lastPathComponent)
+                if let other = byName[key], other.hash != h {
+                    let pair = ImportModel.pair(new: dest, existing: other.url)
+                    DispatchQueue.main.async { self.pairs.append(pair) }
+                } else if byName[key] == nil {
+                    byName[key] = (h, dest)
+                }
                 byHash[h] = dest
                 DispatchQueue.main.async { self.copied += 1 }
             }
@@ -85,6 +113,22 @@ final class ImportModel: ObservableObject {
                 library.reload()
             }
         }
+    }
+
+    /// 이름 비교용: 대소문자, 앞뒤 공백, 끝의 " (1)" 번호를 무시
+    static func key(_ name: String) -> String {
+        var s = name.lowercased().trimmingCharacters(in: .whitespaces)
+        if let r = s.range(of: #"\s*\(\d+\)$"#, options: .regularExpression), r.lowerBound != s.startIndex { s.removeSubrange(r) }
+        return s
+    }
+
+    private static func pair(new: URL, existing: URL) -> DupePair {
+        func info(_ u: URL) -> (Int, Int) {
+            (PDFDocument(url: u)?.pageCount ?? 0, (try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? Int) ?? 0)
+        }
+        let a = info(new), b = info(existing)
+        return DupePair(title: new.deletingPathExtension().lastPathComponent, new: new, existing: existing,
+                        newPages: a.0, existingPages: b.0, newSize: a.1, existingSize: b.1)
     }
 
     /// 폴더 안의 모든 PDF (하위 폴더 포함). iCloud에서 받지 않은 파일(.이름.pdf.icloud)도 실제 이름으로 셉니다.
@@ -134,43 +178,51 @@ struct ImportSheet: View {
     @EnvironmentObject var library: Library
     @Environment(\.dismiss) var dismiss
     @StateObject private var model = ImportModel()
-    @State private var picking = false
+    @State private var pickingFolder = false
+    @State private var pickingFiles = false
+    @State private var showHelp = false
     let firstRun: Bool
 
     var body: some View {
         NavigationStack {
-            VStack(alignment: .leading, spacing: 18) {
-                if firstRun {
-                    Text("MyGoodNotes에 오신 것을 환영합니다").font(.title2.bold())
-                }
-                HStack(spacing: 10) {
-                    Image(systemName: library.iCloudReady ? "icloud.fill" : "icloud.slash").foregroundStyle(library.iCloudReady ? accent : .orange)
-                    Text(library.iCloudReady ? "iCloud의 'MyGoodNotes > 자료' 폴더를 만들었습니다. 노트는 그 안에 저장되어 다른 기기와 동기화됩니다."
-                                             : "iCloud를 쓸 수 없어 이 기기에만 저장합니다. 설정 앱에서 iCloud Drive를 켜면 다음 실행부터 자료 폴더가 만들어집니다.")
-                        .font(.subheadline)
-                }
-                Divider()
-                Text("GoodNotes 4·5 가져오기").font(.headline)
-                Text("GoodNotes에서 문서를 PDF로 내보내 파일 앱이나 iCloud Drive의 폴더에 모아 둔 뒤, 그 폴더를 고르세요. 하위 폴더 구조는 그대로 가져오고, 내용이 완전히 같은 파일은 한 벌만 남깁니다. 원본 폴더의 파일은 지우지 않습니다. (.goodnotes 파일은 필기를 읽을 수 없어 가져오지 못합니다.)")
-                    .font(.subheadline).foregroundStyle(.secondary)
-                if model.running || model.finished {
-                    VStack(alignment: .leading, spacing: 6) {
-                        if model.running { ProgressView(value: Double(model.copied + model.duplicates + model.failed), total: Double(max(1, model.found))) }
-                        Text(model.status).font(.footnote).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
-                        Text("찾은 PDF \(model.found)개 · 가져옴 \(model.copied)개 · 중복이라 건너뜀 \(model.duplicates)개 · 실패 \(model.failed)개").font(.subheadline)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    if firstRun { Text("MyGoodNotes에 오신 것을 환영합니다").font(.title2.bold()) }
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: library.iCloudReady ? "icloud.fill" : "icloud.slash").foregroundStyle(library.iCloudReady ? accent : .orange)
+                        Text(library.iCloudReady ? "iCloud의 'MyGoodNotes > 자료' 폴더를 만들었습니다. 노트는 그 안에 저장되어 다른 기기와 동기화됩니다."
+                                                 : "iCloud를 쓸 수 없어 이 기기에만 저장합니다. 설정 앱에서 iCloud Drive를 켜면 다음 실행부터 자료 폴더가 만들어집니다.")
+                            .font(.subheadline)
+                    }
+                    Divider()
+                    Text("GoodNotes에서 가져오기").font(.headline)
+                    DisclosureGroup(isExpanded: $showHelp) { help } label: { Text("GoodNotes에서 PDF로 내보내는 방법").font(.subheadline.bold()) }
+                    Text("내보낸 PDF가 들어 있는 폴더를 고르면 하위 폴더 구조까지 그대로 가져옵니다. 내용이 완전히 같은 파일은 한 벌만 남기고, 원본 파일은 지우지 않습니다.")
+                        .font(.subheadline).foregroundStyle(.secondary)
+
+                    if model.running || model.finished {
+                        VStack(alignment: .leading, spacing: 6) {
+                            if model.running { ProgressView(value: Double(model.copied + model.duplicates + model.failed), total: Double(max(1, model.found))) }
+                            Text(model.status).font(.footnote).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+                            Text("찾은 PDF \(model.found)개 · 가져옴 \(model.copied)개 · 같은 파일이라 건너뜀 \(model.duplicates)개 · 실패 \(model.failed)개").font(.subheadline)
+                        }
+                    }
+                    if !model.pairs.isEmpty { pairsView }
+
+                    Button { pickingFolder = true } label: {
+                        Label(model.finished ? "다른 폴더 가져오기" : "PDF 폴더 선택", systemImage: "folder.badge.plus").frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent).controlSize(.large).disabled(model.running)
+                    Button { pickingFiles = true } label: {
+                        Label("PDF 파일 골라서 가져오기", systemImage: "doc.badge.plus").frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered).controlSize(.large).disabled(model.running)
+                    .fileImporter(isPresented: $pickingFiles, allowedContentTypes: [.pdf], allowsMultipleSelection: true) { result in
+                        if case .success(let urls) = result { model.run(files: urls, library: library) }
                     }
                 }
-                if !model.sameName.isEmpty {
-                    Text("이름은 같지만 내용이 다른 파일 \(model.sameName.count)개 (둘 다 남겼습니다. 직접 확인해 필요 없는 쪽을 지우세요)").font(.subheadline.bold())
-                    List(model.sameName, id: \.self) { Text($0).font(.footnote) }.frame(minHeight: 120)
-                }
-                Spacer()
-                Button { picking = true } label: {
-                    Label(model.finished ? "다른 폴더 가져오기" : "PDF 폴더 선택", systemImage: "folder.badge.plus").frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent).controlSize(.large).disabled(model.running)
+                .padding(24)
             }
-            .padding(24)
             .navigationTitle(firstRun ? "처음 설정" : "GoodNotes 가져오기")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -178,10 +230,54 @@ struct ImportSheet: View {
                     Button(model.finished ? "완료" : (firstRun ? "건너뛰기" : "닫기")) { dismiss() }.disabled(model.running)
                 }
             }
-            .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
-                if case .success(let url) = result { model.run(source: url, library: library) }
+            .fileImporter(isPresented: $pickingFolder, allowedContentTypes: [.folder]) { result in
+                if case .success(let url) = result { model.run(folder: url, library: library) }
             }
         }
         .interactiveDismissDisabled(model.running)
+    }
+
+    private var help: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("방법 1 · 자동 백업 (문서가 많을 때 추천)").font(.footnote.bold())
+            Text("GoodNotes 설정 → 자동 백업 → 켜기 → 백업 위치를 iCloud Drive로, 형식을 PDF로 고릅니다. 백업이 끝나면 iCloud Drive의 GoodNotes 폴더가 만들어지고, 노트북 폴더 구조가 그대로 유지됩니다. 여기서 그 폴더를 고르세요.")
+            Text("방법 2 · 직접 내보내기").font(.footnote.bold())
+            Text("GoodNotes 문서 목록 → 선택 → 여러 문서를 고르고 → 내보내기 → PDF → 파일에 저장으로 iCloud Drive나 '나의 iPad'의 폴더에 둡니다. 여기서 그 폴더(또는 PDF 파일)를 고르세요.")
+            Text("알아 두세요").font(.footnote.bold())
+            Text("• GoodNotes에서 쓴 필기는 내보낼 때 쪽 그림에 합쳐져, 가져온 뒤에는 지우거나 옮길 수 없고 보이기만 합니다. 새로 쓰는 필기는 그대로 쓰고 지울 수 있습니다.\n• .goodnotes 파일은 GoodNotes 전용 형식이라 필기를 읽을 수 없어 가져오지 못합니다. 꼭 PDF로 내보내세요.\n• 같은 문서를 다시 내보내면 파일이 조금씩 달라 같은 파일로 인식되지 않습니다. 그런 것은 아래 '이름이 같은 파일' 목록에서 고르세요.")
+        }
+        .font(.footnote).foregroundStyle(.secondary)
+        .padding(.top, 6)
+    }
+
+    private func sizeText(_ n: Int) -> String { ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .file) }
+
+    private var pairsView: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("이름이 같은 파일 \(model.pairs.count)쌍").font(.headline)
+            Text("내용이 달라 자동으로 지우지 않았습니다. 같은 문서를 다시 내보낸 것이면 한쪽을 지우세요. 지우기는 되돌릴 수 없습니다.").font(.footnote).foregroundStyle(.secondary)
+            ForEach(model.pairs) { p in
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(p.title).font(.subheadline.bold())
+                    Text("새로 가져옴: \(p.newPages)쪽 · \(sizeText(p.newSize))").font(.caption)
+                    Text("기존: \(p.existingPages)쪽 · \(sizeText(p.existingSize))").font(.caption)
+                    HStack {
+                        Button("새로 가져온 것 지우기", role: .destructive) { remove(p, keepNew: false) }
+                        Button("기존 것 지우기", role: .destructive) { remove(p, keepNew: true) }
+                        Button("둘 다 두기") { model.pairs.removeAll { $0.id == p.id } }
+                    }
+                    .buttonStyle(.bordered).font(.caption)
+                }
+                .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 10).fill(Color(white: 0.18)))
+            }
+        }
+    }
+
+    private func remove(_ p: DupePair, keepNew: Bool) {
+        let gone = keepNew ? p.existing : p.new
+        try? FileManager.default.removeItem(at: gone)
+        model.pairs.removeAll { $0.id == p.id }
+        library.reload()
     }
 }
