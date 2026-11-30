@@ -2,6 +2,7 @@ name: iOS build
 on:
   push:
     branches: ['**']
+    paths-ignore: ['**.md']
   workflow_dispatch:
 permissions:
   contents: write
