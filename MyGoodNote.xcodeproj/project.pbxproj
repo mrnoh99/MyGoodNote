@@ -11,6 +11,7 @@
 		8E7782974C47FF191252E31F /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A17FE79F3E7F9881D56256D3 /* Assets.xcassets */; };
 		9152A9412278295E9DA1E63E /* ZoomWriting.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5EE5C0643B1F4C60E3DA9E59 /* ZoomWriting.swift */; };
 		94A0FCC2EACD324B04401B58 /* Notebook.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3DB8E44A1CC321F5FFA2F530 /* Notebook.swift */; };
+		B1F626CEFA2B225780C2A296 /* ZIPFoundation in Frameworks */ = {isa = PBXBuildFile; productRef = 35EA67A9E70717FBF25B4176 /* ZIPFoundation */; };
 		B683FDB29B686AFC55D177E4 /* Importer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2CEE08DF916667E4B18E3187 /* Importer.swift */; };
 		D72B5F179BE90A93F0C40FE5 /* Dictation.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD4297B14F0F4343FF00DE0D /* Dictation.swift */; };
 		DD248FB8E8E0655A0CD286CA /* NoteController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5BC90D3F737866EC4844E155 /* NoteController.swift */; };
@@ -32,6 +33,17 @@
 		CD4297B14F0F4343FF00DE0D /* Dictation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Dictation.swift; sourceTree = "<group>"; };
 		E097624AE87CBD385D579FBC /* Panels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Panels.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		A16937FAB4ED2F9C74B06638 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B1F626CEFA2B225780C2A296 /* ZIPFoundation in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
 		00AD40D1498413EA31AFD443 = {
@@ -77,6 +89,7 @@
 			buildPhases = (
 				15FCAC6D8F460196608B8033 /* Sources */,
 				6DE14704F71EA8947E18857E /* Resources */,
+				A16937FAB4ED2F9C74B06638 /* Frameworks */,
 			);
 			buildRules = (
 			);
@@ -84,6 +97,7 @@
 			);
 			name = MyGoodNote;
 			packageProductDependencies = (
+				35EA67A9E70717FBF25B4176 /* ZIPFoundation */,
 			);
 			productName = MyGoodNote;
 			productReference = 764EA64BD079B13C245F4989 /* MyGoodNote.app */;
@@ -109,6 +123,9 @@
 			);
 			mainGroup = 00AD40D1498413EA31AFD443;
 			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				3E858A7A227A99C03874B6A5 /* XCRemoteSwiftPackageReference "ZIPFoundation" */,
+			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = F6A057A51B0ED17AD0E1B4DE /* Products */;
 			projectDirPath = "";
@@ -334,6 +351,25 @@
 			defaultConfigurationName = Debug;
 		};
 /* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		3E858A7A227A99C03874B6A5 /* XCRemoteSwiftPackageReference "ZIPFoundation" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/weichsel/ZIPFoundation";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 0.9.19;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		35EA67A9E70717FBF25B4176 /* ZIPFoundation */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 3E858A7A227A99C03874B6A5 /* XCRemoteSwiftPackageReference "ZIPFoundation" */;
+			productName = ZIPFoundation;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = EB9A6B718529E3AFCD877552 /* Project object */;
 }
