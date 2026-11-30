@@ -26,7 +26,7 @@ targets:
     info:
       path: MyGoodNote/Info.plist
       properties:
-        CFBundleDisplayName: MyGoodNote
+        CFBundleDisplayName: MyGoodNotes
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen: {}
