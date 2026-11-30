@@ -27,6 +27,8 @@ final class LibraryUI: ObservableObject {
     @Published var tabs: [NoteItem] = []
     @Published var active: NoteItem?
     @Published var showEditor = false
+    @Published var showImport = false
+    @Published var firstRun = false
     @Published var renaming: NoteItem?
     @Published var newName = ""
     @Published var moving: NoteItem?
@@ -95,6 +97,13 @@ struct RootView: View {
         }
         .alert(ui.message ?? "", isPresented: Binding(get: { ui.message != nil }, set: { if !$0 { ui.message = nil } })) { Button("확인") {} }
         .sheet(item: $ui.moving) { n in MoveSheet(item: n) }
+        .sheet(isPresented: $ui.showImport, onDismiss: { UserDefaults.standard.set(true, forKey: "setupDone"); ui.firstRun = false; library.reload() }) {
+            ImportSheet(firstRun: ui.firstRun)
+        }
+        .onAppear {
+            library.connectICloud()
+            if !UserDefaults.standard.bool(forKey: "setupDone") { ui.firstRun = true; ui.showImport = true }
+        }
         .fullScreenCover(isPresented: $ui.showEditor, onDismiss: { library.reload() }) {
             if let item = ui.active {
                 NoteScreen(item: item, tabs: ui.tabs) { ui.showEditor = false }
@@ -310,6 +319,7 @@ struct DocumentsTab: View {
         Menu {
             Button { creating = true } label: { Label("노트", systemImage: "square.and.pencil") }
             Button { picking = true } label: { Label("PDF 가져오기", systemImage: "doc.badge.plus") }
+            Button { ui.firstRun = false; ui.showImport = true } label: { Label("GoodNotes에서 가져오기", systemImage: "square.and.arrow.down.on.square") }
             Button { folderName = ""; naming = true } label: { Label("폴더", systemImage: "folder.badge.plus") }
         } label: {
             HStack(spacing: 16) {

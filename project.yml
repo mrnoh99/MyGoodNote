@@ -23,9 +23,20 @@ targets:
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: MyGoodNote/Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    entitlements:
+      path: MyGoodNote/MyGoodNote.entitlements
+      properties:
+        com.apple.developer.icloud-container-identifiers: [iCloud.com.mrnoh99.mygoodnote]
+        com.apple.developer.icloud-services: [CloudDocuments]
+        com.apple.developer.ubiquity-container-identifiers: [iCloud.com.mrnoh99.mygoodnote]
     info:
       path: MyGoodNote/Info.plist
       properties:
+        NSUbiquitousContainers:
+          iCloud.com.mrnoh99.mygoodnote:
+            NSUbiquitousContainerIsDocumentScopePublic: true
+            NSUbiquitousContainerName: MyGoodNotes
+            NSUbiquitousContainerSupportedFolderLevels: Any
         CFBundleDisplayName: MyGoodNotes
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)

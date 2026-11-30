@@ -29,5 +29,5 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -f MyGoodNote.xcodeproj MyGoodNote/Info.plist
+          git add -f MyGoodNote.xcodeproj MyGoodNote/Info.plist MyGoodNote/MyGoodNote.entitlements
           if git diff --cached --quiet; then echo "project unchanged"; else git commit -m "CI: generated Xcode project" && git push; fi

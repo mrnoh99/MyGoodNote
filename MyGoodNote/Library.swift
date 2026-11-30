@@ -24,8 +24,38 @@ final class Library: ObservableObject {
     private let defaults = UserDefaults.standard
     private var notebooks: Set<String> = []
 
-    static var folder: URL {
+    static var localFolder: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    }
+
+    /// iCloud 'MyGoodNotes > 자료' once it is there, else the app's own Documents folder
+    static var cloudRoot: URL?
+    static var folder: URL { cloudRoot ?? localFolder }
+    static let cloudFolderName = "자료"
+    @Published var iCloudReady = false
+
+    /// the app's iCloud container: its Documents/자료 folder is made and becomes the library. Asked off the main thread
+    /// (the first call can take a while). Notes already in the local folder are moved over once.
+    func connectICloud() {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let fm = FileManager.default
+            guard let container = fm.url(forUbiquityContainerIdentifier: nil) else { return }
+            let root = container.appendingPathComponent("Documents").appendingPathComponent(Library.cloudFolderName)
+            do { try fm.createDirectory(at: root, withIntermediateDirectories: true) } catch { return }
+            if !UserDefaults.standard.bool(forKey: "migratedToICloud") {
+                let skip: Set<String> = ["Inbox", ".Trash"]
+                for u in (try? fm.contentsOfDirectory(at: Library.localFolder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? [] where !skip.contains(u.lastPathComponent) {
+                    let dest = root.appendingPathComponent(u.lastPathComponent)
+                    if !fm.fileExists(atPath: dest.path) { try? fm.moveItem(at: u, to: dest) }
+                }
+                UserDefaults.standard.set(true, forKey: "migratedToICloud")
+            }
+            DispatchQueue.main.async {
+                Library.cloudRoot = root
+                self?.iCloudReady = true
+                self?.reload()
+            }
+        }
     }
 
     static func rel(_ url: URL) -> String {
@@ -60,8 +90,20 @@ final class Library: ObservableObject {
     func contents(of dir: URL? = nil) -> [NoteItem] {
         let d = dir ?? Library.folder
         let urls = (try? FileManager.default.contentsOfDirectory(at: d, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey, .isDirectoryKey],
-                                                                  options: [.skipsHiddenFiles])) ?? []
-        return urls.compactMap(item)
+                                                                  options: [])) ?? []
+        var out: [NoteItem] = []
+        for u in urls {
+            let n = u.lastPathComponent
+            // a file iCloud has not downloaded yet is a hidden ".name.icloud" stub: ask for it, it shows when it is there
+            if n.hasPrefix("."), n.hasSuffix(".icloud") {
+                let real = d.appendingPathComponent(String(n.dropFirst().dropLast(".icloud".count)))
+                try? FileManager.default.startDownloadingUbiquitousItem(at: real)
+                continue
+            }
+            if n.hasPrefix(".") { continue }
+            if let i = item(u) { out.append(i) }
+        }
+        return out
     }
 
     /// every note, folders below folders included
