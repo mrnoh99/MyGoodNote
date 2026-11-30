@@ -6,7 +6,7 @@ import UIKit
 /// What is written there is put onto the page at the frame's size, then the strip shows the page again.
 final class ZoomWritingView: UIView, PKCanvasViewDelegate {
     /// the frame on the page, in page points (y down, as the page's canvas)
-    private(set) var window = CGRect(x: 24, y: 60, width: 300, height: 80)
+    private(set) var zoomRect = CGRect(x: 24, y: 60, width: 300, height: 80)
     var page: PDFPage?
     /// the page's box (crop box) and the page's ink as it is now
     var pageBox: () -> CGRect = { .zero }
@@ -76,13 +76,13 @@ final class ZoomWritingView: UIView, PKCanvasViewDelegate {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        if canvas.bounds.width > 0, abs(window.height - window.width * canvas.bounds.height / canvas.bounds.width) > 0.5 { fitWindow() }
+        if canvas.bounds.width > 0, abs(zoomRect.height - zoomRect.width * canvas.bounds.height / canvas.bounds.width) > 0.5 { fitWindow() }
     }
 
     /// the frame's height follows the strip's shape
     private func fitWindow() {
         guard canvas.bounds.width > 0 else { return }
-        window.size.height = window.width * canvas.bounds.height / canvas.bounds.width
+        zoomRect.size.height = zoomRect.width * canvas.bounds.height / canvas.bounds.width
         refresh()
     }
 
@@ -92,7 +92,7 @@ final class ZoomWritingView: UIView, PKCanvasViewDelegate {
         let b = pageBox()
         margin = max(12, b.width * 0.04)
         let w = max(120, b.width * 0.5)
-        window = CGRect(x: margin, y: min(max(0, b.height * 0.06), max(0, b.height - 40)), width: w, height: w * 0.25)
+        zoomRect = CGRect(x: margin, y: min(max(0, b.height * 0.06), max(0, b.height - 40)), width: w, height: w * 0.25)
         fitWindow()
         refresh()
     }
@@ -102,21 +102,21 @@ final class ZoomWritingView: UIView, PKCanvasViewDelegate {
         var w = r
         w.origin.x = max(0, min(w.origin.x, max(0, b.width - w.width)))
         w.origin.y = max(0, min(w.origin.y, max(0, b.height - w.height)))
-        window = w
+        zoomRect = w
         refresh()
     }
 
-    private func shift(dx: CGFloat) { var w = window; w.origin.x += dx; margin += dx; move(to: w) }
-    private func stepForward() { var w = window; w.origin.x += w.width * 0.8; move(to: w) }
-    private func stepBack() { var w = window; w.origin.x -= w.width * 0.8; move(to: w) }
-    private func newLine() { var w = window; w.origin.x = margin; w.origin.y += w.height * 0.85; move(to: w) }
+    private func shift(dx: CGFloat) { var w = zoomRect; w.origin.x += dx; margin += dx; move(to: w) }
+    private func stepForward() { var w = zoomRect; w.origin.x += w.width * 0.8; move(to: w) }
+    private func stepBack() { var w = zoomRect; w.origin.x -= w.width * 0.8; move(to: w) }
+    private func newLine() { var w = zoomRect; w.origin.x = margin; w.origin.y += w.height * 0.85; move(to: w) }
 
     /// the page inside the frame, with its ink, as the strip's background
     func refresh() {
-        windowChanged(window)
-        guard let page, canvas.bounds.width > 0, window.width > 0 else { return }
+        windowChanged(zoomRect)
+        guard let page, canvas.bounds.width > 0, zoomRect.width > 0 else { return }
         let size = canvas.bounds.size
-        let k = size.width / window.width
+        let k = size.width / zoomRect.width
         let box = pageBox()
         let ink = inkProvider()
         let image = UIGraphicsImageRenderer(size: size).image { ctx in
@@ -125,14 +125,14 @@ final class ZoomWritingView: UIView, PKCanvasViewDelegate {
             g.fill(CGRect(origin: .zero, size: size))
             g.saveGState()
             g.scaleBy(x: k, y: k)
-            g.translateBy(x: -window.minX, y: -window.minY)
+            g.translateBy(x: -zoomRect.minX, y: -zoomRect.minY)
             // page points, y down → the PDF's y up
             g.translateBy(x: 0, y: box.height)
             g.scaleBy(x: 1, y: -1)
             g.translateBy(x: -box.minX, y: -box.minY)
             page.draw(with: .cropBox, to: g)
             g.restoreGState()
-            ink.image(from: window, scale: max(1, k * UIScreen.main.scale)).draw(in: CGRect(origin: .zero, size: size))
+            ink.image(from: zoomRect, scale: max(1, k * UIScreen.main.scale)).draw(in: CGRect(origin: .zero, size: size))
         }
         background.image = image
     }
@@ -143,8 +143,8 @@ final class ZoomWritingView: UIView, PKCanvasViewDelegate {
     func canvasViewDidEndUsingTool(_ canvasView: PKCanvasView) {
         let strokes = canvasView.drawing.strokes
         guard !strokes.isEmpty, canvas.bounds.width > 0 else { return }
-        let k = window.width / canvas.bounds.width
-        let t = CGAffineTransform(scaleX: k, y: k).concatenating(CGAffineTransform(translationX: window.minX, y: window.minY))
+        let k = zoomRect.width / canvas.bounds.width
+        let t = CGAffineTransform(scaleX: k, y: k).concatenating(CGAffineTransform(translationX: zoomRect.minX, y: zoomRect.minY))
         var moved: [PKStroke] = []
         var right: CGFloat = 0
         for var s in strokes {
@@ -155,7 +155,7 @@ final class ZoomWritingView: UIView, PKCanvasViewDelegate {
         canvasView.drawing = PKDrawing()
         commit(moved)
         // near the right edge: the frame goes on by itself, as GoodNotes' does
-        if right > canvas.bounds.width * 0.82 { var w = window; w.origin.x += w.width * 0.6; move(to: w) } else { refresh() }
+        if right > canvas.bounds.width * 0.82 { var w = zoomRect; w.origin.x += w.width * 0.6; move(to: w) } else { refresh() }
     }
 }
 
