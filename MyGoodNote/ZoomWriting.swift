@@ -88,6 +88,7 @@ final class ZoomWritingView: UIView, PKCanvasViewDelegate {
 
     /// starts at the page's top left (or where the last line ended), half the page wide
     func start(on page: PDFPage) {
+        settle()
         self.page = page
         let b = pageBox()
         margin = max(12, b.width * 0.04)
@@ -106,10 +107,10 @@ final class ZoomWritingView: UIView, PKCanvasViewDelegate {
         refresh()
     }
 
-    private func shift(dx: CGFloat) { var w = zoomRect; w.origin.x += dx; margin += dx; move(to: w) }
-    private func stepForward() { var w = zoomRect; w.origin.x += w.width * 0.8; move(to: w) }
-    private func stepBack() { var w = zoomRect; w.origin.x -= w.width * 0.8; move(to: w) }
-    private func newLine() { var w = zoomRect; w.origin.x = margin; w.origin.y += w.height * 0.85; move(to: w) }
+    private func shift(dx: CGFloat) { settle(); var w = zoomRect; w.origin.x += dx; margin += dx; move(to: w) }
+    private func stepForward() { settle(); var w = zoomRect; w.origin.x += w.width * 0.8; move(to: w) }
+    private func stepBack() { settle(); var w = zoomRect; w.origin.x -= w.width * 0.8; move(to: w) }
+    private func newLine() { settle(); var w = zoomRect; w.origin.x = margin; w.origin.y += w.height * 0.85; move(to: w) }
 
     /// the page inside the frame, with its ink, as the strip's background
     func refresh() {
@@ -137,25 +138,87 @@ final class ZoomWritingView: UIView, PKCanvasViewDelegate {
         background.image = image
     }
 
-    // what is written here goes onto the page, smaller
-    func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {}
+    // MARK: what is written here goes onto the page, smaller
+    //
+    // A stroke is put onto the page as soon as the canvas reports it (not when the Pencil lifts: then the stroke may not be in the
+    // drawing yet). The strip is cleared only after the Pencil has been still for a moment, never while a stroke is being drawn
+    // (clearing the canvas then throws the stroke away). Until then the strokes stay shown here, and the page shows them too.
+
+    /// how many of the canvas' strokes are already on the page
+    private var committed = 0
+    private var drawingNow = false
+    private var idleTimer: Timer?
+    /// the last stroke ended near the right edge: the frame goes on once the strip is cleared
+    private var advance = false
+
+    func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
+        drawingNow = true
+        idleTimer?.invalidate()
+    }
+
+    func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
+        sync()
+        if !drawingNow { scheduleIdle() }
+    }
 
     func canvasViewDidEndUsingTool(_ canvasView: PKCanvasView) {
-        let strokes = canvasView.drawing.strokes
-        guard !strokes.isEmpty, canvas.bounds.width > 0 else { return }
+        drawingNow = false
+        sync()
+        scheduleIdle()
+    }
+
+    /// the strokes not yet on the page, moved onto it at the frame's size
+    private func sync() {
+        let strokes = canvas.drawing.strokes
+        if strokes.count < committed { committed = strokes.count; return } // undone here
+        guard strokes.count > committed, canvas.bounds.width > 0 else { return }
         let k = zoomRect.width / canvas.bounds.width
         let t = CGAffineTransform(scaleX: k, y: k).concatenating(CGAffineTransform(translationX: zoomRect.minX, y: zoomRect.minY))
         var moved: [PKStroke] = []
-        var right: CGFloat = 0
-        for var s in strokes {
-            right = max(right, s.renderBounds.maxX)
+        for var s in strokes[committed...] {
+            if s.renderBounds.maxX > canvas.bounds.width * 0.82 { advance = true }
             s.transform = s.transform.concatenating(t)
             moved.append(s)
         }
-        canvasView.drawing = PKDrawing()
+        committed = strokes.count
         commit(moved)
-        // near the right edge: the frame goes on by itself, as GoodNotes' does
-        if right > canvas.bounds.width * 0.82 { var w = zoomRect; w.origin.x += w.width * 0.6; move(to: w) } else { refresh() }
+    }
+
+    private func scheduleIdle() {
+        idleTimer?.invalidate()
+        idleTimer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: false) { [weak self] _ in self?.idle() }
+    }
+
+    /// the Pencil has been still: clear the strip (its strokes are on the page), go on if the line ran out, show the page again
+    private func idle() {
+        guard !drawingNow else { scheduleIdle(); return }
+        clearStrip()
+        if advance {
+            advance = false
+            var w = zoomRect
+            w.origin.x += w.width * 0.6
+            move(to: w)
+        } else {
+            refresh()
+        }
+    }
+
+    private func clearStrip() {
+        if canvas.drawing.strokes.count > 0 || committed > 0 { canvas.drawing = PKDrawing() }
+        committed = 0
+    }
+
+    /// before the frame is moved by hand (or the page changes): what was written goes first
+    private func settle() {
+        idleTimer?.invalidate()
+        sync()
+        if !drawingNow { clearStrip() }
+        advance = false
+    }
+
+    override func willMove(toSuperview newSuperview: UIView?) {
+        super.willMove(toSuperview: newSuperview)
+        if newSuperview == nil { idleTimer?.invalidate() }
     }
 }
 

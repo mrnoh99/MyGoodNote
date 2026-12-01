@@ -730,7 +730,6 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
             inkChanged.insert(id)
             markDirty(structural: false)
         }
-        zoomView?.refresh()
     }
 
     // MARK: shapes (a drawn shape in the pen's color, in the middle of the page; the lasso then moves and sizes it)
