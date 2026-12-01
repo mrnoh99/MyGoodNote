@@ -51,6 +51,8 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
     private let zoomFrame = UIView()
     private let laser = LaserView()
     private let zoomButton = UIButton(configuration: .plain())
+    /// the eraser and the lasso work on the canvas: the pen strokes of the pages are taken into it then
+    private var takesInkNow: Bool { writing && (tool == .eraser || tool == .lasso) }
     private var inking: Bool { tool == .pen || tool == .eraser || tool == .marker || tool == .lasso }
     private let textTap = UITapGestureRecognizer()
     var doc: PDFDocument
@@ -648,6 +650,14 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         let t = currentPKTool()
         let ink = writing && inking
         for c in canvases.values { c.tool = t; c.isUserInteractionEnabled = ink; c.drawingPolicy = pencilOnly ? .pencilOnly : .anyInput }
+        if takesInkNow {
+            for (id, c) in canvases {
+                guard let page = canvasPage[ObjectIdentifier(c)], !taken.contains(id) else { continue }
+                var d = c.drawing
+                d.strokes = takeInk(of: page).strokes + d.strokes
+                c.drawing = d
+            }
+        }
         pdfView.isInMarkupMode = ink // off: text can be selected
         textTap.isEnabled = writing && tool == .text
         laser.isHidden = tool != .laser
@@ -1030,7 +1040,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         guard let a = n.userInfo?["PDFAnnotationHit"] as? PDFAnnotation, let page = a.page else { return }
         // a form field tapped on the page: its value is the page's now (checkboxes toggle, text is typed): the file needs a full save
         if a.type == "Widget" { markDirty(); return }
-        guard a.type != "Link" else { return }
+        guard a.type != "Link", !(a.type ?? "").lowercased().contains("ink") else { return }
         let sheet = UIAlertController(title: nil, message: nil, preferredStyle: .actionSheet)
         sheet.addAction(UIAlertAction(title: "지우기", style: .destructive) { [weak self] _ in page.removeAnnotation(a); self?.markDirty() })
         sheet.addAction(UIAlertAction(title: "취소", style: .cancel))
@@ -1217,7 +1227,8 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         c.isScrollEnabled = false
         c.isUserInteractionEnabled = writing && inking
         c.tool = currentPKTool()
-        c.drawing = drawings[id] ?? takeInk(of: page)
+        // the page's own pen strokes stay as PDF annotations, drawn by PDFKit (sharp and even), until the eraser or the lasso needs them in the canvas
+        c.drawing = drawings[id] ?? (takesInkNow ? takeInk(of: page) : PKDrawing())
         c.delegate = self
         canvases[id] = c
         canvasPage[ObjectIdentifier(c)] = page
