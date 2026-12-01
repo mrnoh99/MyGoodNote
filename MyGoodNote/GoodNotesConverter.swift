@@ -19,7 +19,13 @@ enum GoodNotesConverter {
         var blanks = 0
         var strokes = 0
         var notes: [String] = []
+        /// 읽지 못한 필기 요소의 구조(진단용): 요소 종류마다 처음 몇 개만
+        var dumps: [String] = []
     }
+
+    /// 진단용 구조 기록을 요소 종류마다 몇 개까지 남길지 (가져오기 한 번에 대해)
+    private static var dumpBudget: [String: Int] = [:]
+    static func resetDumps() { dumpBudget = [:] }
 
     /// 읽지 못하는 파일이 있어도 알려 줄 필요 없는 것들
     private static func isKnown(_ name: String) -> Bool {
@@ -110,7 +116,7 @@ enum GoodNotesConverter {
             // 그 쪽의 필기
             let inkFile = dir.appendingPathComponent("\(pid).annotation")
             if fm.fileExists(atPath: inkFile.path) {
-                if let strokes = readStrokes(inkFile, unsupported: &unsupported) {
+                if let strokes = readStrokes(inkFile, unsupported: &unsupported, dumps: &r.dumps) {
                     r.strokes += addInk(strokes, to: page)
                 } else { inkFailed += 1 }
             }
@@ -136,7 +142,7 @@ enum GoodNotesConverter {
         var color: UIColor
     }
 
-    private static func readStrokes(_ file: URL, unsupported: inout [String: Int]) -> [Stroke]? {
+    private static func readStrokes(_ file: URL, unsupported: inout [String: Int], dumps: inout [String]) -> [Stroke]? {
         guard let packed = try? Data(contentsOf: file), let raw = inflate(packed), let arc = KeyedArchive(raw) else { return nil }
         var out: [Stroke] = []
         for item in arc.items(arc.field(arc.root, "objects")) {
@@ -159,9 +165,47 @@ enum GoodNotesConverter {
                 } else { unsupported[cls, default: 0] += 1 }
             default:
                 unsupported[cls, default: 0] += 1
+                // 이 종류를 처음 만났으면(가져오기 전체에서 3번까지) 구조를 기록해 둡니다: 다음에 읽을 수 있도록
+                if dumpBudget[cls, default: 0] < 3 {
+                    dumpBudget[cls, default: 0] += 1
+                    dumps.append("구조 " + describe(arc, item, depth: 0))
+                }
             }
         }
         return out
+    }
+
+    // MARK: 진단: 읽지 못한 요소의 필드 구성
+
+    private static func describe(_ arc: KeyedArchive, _ item: BValue, depth: Int) -> String {
+        guard case .dict(let d) = item else { return "?" }
+        var parts: [String] = []
+        for k in d.keys.sorted() where k != "$class" { parts.append("\(k)=" + brief(arc, arc.resolve(d[k]), depth)) }
+        return (arc.className(item) ?? "?") + "{" + parts.joined(separator: ", ") + "}"
+    }
+
+    private static func brief(_ arc: KeyedArchive, _ v: BValue?, _ depth: Int) -> String {
+        guard let v else { return "nil" }
+        switch v {
+        case .string(let s): return "\"" + String(s.prefix(60)) + "\""
+        case .int(let i): return "\(i)"
+        case .real(let r): return String(format: "%.3f", r)
+        case .bool(let b): return "\(b)"
+        case .data(let d):
+            let b = [UInt8](d)
+            var sig = ""
+            // 획 데이터는 "tpl\0" + 길이 + 서식 문자열로 시작합니다
+            if b.count > 9, b[0] == 0x74, b[1] == 0x70, b[2] == 0x6c, b[3] == 0 {
+                var i = 8
+                var s = ""
+                while i < b.count, b[i] != 0, s.count < 80 { s.append(Character(UnicodeScalar(b[i]))); i += 1 }
+                sig = " sig=" + s
+            }
+            return "data[\(b.count)]" + sig + " head=" + b.prefix(40).map { String(format: "%02x", $0) }.joined()
+        case .array(let a): return "array[\(a.count)]"
+        case .dict: return depth < 1 ? describe(arc, v, depth: depth + 1) : "{…}"
+        default: return "?"
+        }
     }
 
     /// "{449.39, 56.52}" → 점

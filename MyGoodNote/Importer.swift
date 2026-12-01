@@ -244,7 +244,8 @@ final class ImportModel: ObservableObject {
             var pdfs: [(entry: Entry, parts: [String])] = []
             var nested: [(entry: Entry, parts: [String])] = []
             for entry in archive where entry.type == .file {
-                let parts = ImportModel.safeParts(entry.path)
+                // 압축 안의 이름도 깨져 있거나 너무 길 수 있어 풀기 전에 바로잡습니다(길면 폴더를 만들지 못합니다)
+                let parts = ImportModel.safeParts(entry.path).map { ImportModel.fixName($0) }
                 guard let last = parts.last else { continue }
                 if parts.contains("__MACOSX") || last.hasPrefix("._") { continue }
                 let ext = (last as NSString).pathExtension.lowercased()
@@ -335,6 +336,7 @@ final class ImportModel: ObservableObject {
         found = 0; total = 0; skipped = 0; copied = 0; duplicates = 0; failed = 0; pairs = []; messages = []; log = []
         status = "시작하는 중…"
         addLog("가져오기 시작")
+        GoodNotesConverter.resetDumps()
         UIApplication.shared.isIdleTimerDisabled = true // 오래 걸려도 화면이 꺼지지 않게
         let target = Library.folder.appendingPathComponent(ImportModel.folderName)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -459,6 +461,7 @@ final class ImportModel: ObservableObject {
         let c = GoodNotesConverter.convert(package: pkgRoot, to: out)
         // 첫 줄은 "N쪽 PDF로 변환…" 요약이라 문제가 있을 때만 나머지 줄을 알립니다
         r.info.append(contentsOf: c.notes)
+        r.info.append(contentsOf: c.dumps)
         r.notes.append(contentsOf: c.notes.dropFirst())
         if c.pdf != nil { r.converted += 1; r.strokes += c.strokes } else { r.notes.append(contentsOf: c.notes.prefix(1)) }
     }
@@ -560,7 +563,37 @@ final class ImportModel: ObservableObject {
         var t = s
         if s.unicodeScalars.contains(where: { $0.value > 127 }), let d = s.data(using: ImportModel.cp437),
            let u = String(data: d, encoding: .utf8), u != s, u.unicodeScalars.contains(where: { $0.value > 127 }) { t = u }
-        return t.precomposedStringWithCanonicalMapping
+        if let d = decodeDashHex(t) { t = d }
+        return clamp(t.precomposedStringWithCanonicalMapping)
+    }
+
+    /// "-EC-84-B8-EB-AC-B4…"처럼 한글의 UTF-8 바이트를 16진수와 "-"로 적은 이름을 한글로 되돌립니다 (빈 칸은 공백)
+    static func decodeDashHex(_ s: String) -> String? {
+        guard s.hasPrefix("-") else { return nil }
+        let ext = (s as NSString).pathExtension
+        let base = ext.isEmpty ? s : String(s.dropLast(ext.count + 1))
+        var bytes: [UInt8] = []
+        var hexCount = 0
+        for t in base.split(separator: "-", omittingEmptySubsequences: false).dropFirst() {
+            if t.isEmpty { bytes.append(0x20); continue }
+            let chars = Array(t)
+            guard chars.count >= 2, let b = UInt8(String(chars[0...1]), radix: 16) else { return nil }
+            bytes.append(b)
+            hexCount += 1
+            if chars.count > 2 { bytes.append(contentsOf: Array(String(chars[2...]).utf8)) }
+        }
+        guard hexCount >= 3, let out = String(bytes: bytes, encoding: .utf8) else { return nil }
+        return ext.isEmpty ? out : out + "." + ext
+    }
+
+    /// 파일 이름 한 조각을 200바이트 안으로 (파일 시스템 한도는 255바이트). 확장자는 남깁니다
+    static func clamp(_ s: String) -> String {
+        guard s.utf8.count > 200 else { return s }
+        let ext = (s as NSString).pathExtension
+        let keep = ext.isEmpty || ext.utf8.count > 12 ? "" : "." + ext
+        var base = keep.isEmpty ? s : String(s.dropLast(keep.count))
+        while base.utf8.count > 200 - keep.utf8.count, !base.isEmpty { base.removeLast() }
+        return base + keep
     }
 
     static func fixPath(_ rel: String) -> String {
