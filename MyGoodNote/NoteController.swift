@@ -51,8 +51,8 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
     private let zoomFrame = UIView()
     private let laser = LaserView()
     private let zoomButton = UIButton(configuration: .plain())
-    /// the eraser and the lasso work on the canvas: the pen strokes of the pages are taken into it then
-    private var takesInkNow: Bool { writing && (tool == .eraser || tool == .lasso) }
+    /// the lasso works on the canvas: the pen strokes of the pages are taken into it then (the eraser takes the page's own strokes off by itself)
+    private var takesInkNow: Bool { writing && tool == .lasso }
     private var inking: Bool { tool == .pen || tool == .eraser || tool == .marker || tool == .lasso }
     private let textTap = UITapGestureRecognizer()
     var doc: PDFDocument
@@ -91,6 +91,10 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
     private var canvases: [ObjectIdentifier: PKCanvasView] = [:]
     private var drawings: [ObjectIdentifier: PKDrawing] = [:]
     private var taken = Set<ObjectIdentifier>()
+    /// a page's own pen strokes (PDF annotations) shown by an ImportedInkView and hidden in the page meanwhile; they are shown again for the save
+    private var hiddenInk: [ObjectIdentifier: [PDFAnnotation]] = [:]
+    private var importedViews: [ObjectIdentifier: ImportedInkView] = [:]
+    private var ownEraser: [ObjectIdentifier: UILongPressGestureRecognizer] = [:]
     private var dirty = false
     /// a change the quick save cannot write (pages added, moved, turned or deleted, bookmarks, text marks, text boxes)
     private var structural = false
@@ -610,7 +614,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         guard let next = fresh, !next.isLocked, next.pageCount > 0 else { return }
         let pageIndex = pdfView.currentPage.map { doc.index(for: $0) } ?? 0
         let scale = pdfView.scaleFactor, auto = pdfView.autoScales
-        canvases.removeAll(); drawings.removeAll(); taken.removeAll(); inkChanged.removeAll(); canvasPage.removeAll(); settled.removeAll()
+        canvases.removeAll(); drawings.removeAll(); taken.removeAll(); inkChanged.removeAll(); canvasPage.removeAll(); settled.removeAll(); hiddenInk.removeAll(); importedViews.removeAll()
         structural = false
         doc = next
         pdfView.document = next
@@ -650,12 +654,17 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         let t = currentPKTool()
         let ink = writing && inking
         for c in canvases.values { c.tool = t; c.isUserInteractionEnabled = ink; c.drawingPolicy = pencilOnly ? .pencilOnly : .anyInput }
+        let touches: [NSNumber] = pencilOnly ? [NSNumber(value: UITouch.TouchType.pencil.rawValue)] : [NSNumber(value: UITouch.TouchType.direct.rawValue), NSNumber(value: UITouch.TouchType.pencil.rawValue)]
+        for er in ownEraser.values { er.isEnabled = ink && tool == .eraser; er.allowedTouchTypes = touches }
         if takesInkNow {
             for (id, c) in canvases {
                 guard let page = canvasPage[ObjectIdentifier(c)], !taken.contains(id) else { continue }
                 var d = c.drawing
                 d.strokes = takeInk(of: page).strokes + d.strokes
                 c.drawing = d
+                importedViews[ObjectIdentifier(c)]?.removeFromSuperview()
+                importedViews[ObjectIdentifier(c)] = nil
+                hiddenInk[id] = nil
             }
         }
         pdfView.isInMarkupMode = ink // off: text can be selected
@@ -1229,6 +1238,15 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         c.tool = currentPKTool()
         // the page's own pen strokes stay as PDF annotations, drawn by PDFKit (sharp and even), until the eraser or the lasso needs them in the canvas
         c.drawing = drawings[id] ?? (takesInkNow ? takeInk(of: page) : PKDrawing())
+        if !taken.contains(id) { showOwnInk(on: c, page: page) }
+        // the eraser takes the page's own strokes (they are not in the canvas) off: a stroke goes when the eraser passes over it
+        let er = UILongPressGestureRecognizer(target: self, action: #selector(eraseOwnInk(_:)))
+        er.minimumPressDuration = 0
+        er.allowableMovement = .greatestFiniteMagnitude
+        er.cancelsTouchesInView = false
+        er.delegate = self
+        c.addGestureRecognizer(er)
+        ownEraser[ObjectIdentifier(c)] = er
         c.delegate = self
         canvases[id] = c
         canvasPage[ObjectIdentifier(c)] = page
@@ -1242,6 +1260,8 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         drawings[id] = c.drawing
         canvases[id] = nil
         canvasPage[ObjectIdentifier(c)] = nil
+        importedViews[ObjectIdentifier(c)] = nil
+        ownEraser[ObjectIdentifier(c)] = nil
     }
 
     // the pen layer drawn at the zoom the page is shown at (it was drawn at the page's own size and stretched: blurry)
@@ -1291,14 +1311,15 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
 
     /// a page's pen strokes (Ink annotations) taken into its canvas: drawn by PencilKit, erasable and movable; they go
     /// back into the file as Ink annotations when it is saved
-    private func takeInk(of page: PDFPage) -> PKDrawing {
-        guard page.rotation % 360 == 0 else { return PKDrawing() } // a turned page keeps its ink as it is
+    /// one pen stroke read from an Ink annotation, in the canvas' coordinates (the page's box, y down)
+    private struct InkItem { let points: [CGPoint]; let width: CGFloat; let color: UIColor; let marker: Bool; let annotation: PDFAnnotation }
+
+    /// the Ink annotations of a page read, whatever shape PDFKit hands the ink list over in: arrays of numbers (x, y, x, y…) or of points
+    private func inkItems(of page: PDFPage) -> [InkItem] {
         let b = box(page)
-        var strokes: [PKStroke] = []
-        var inkCount = 0, readCount = 0
+        var out: [InkItem] = []
         for a in page.annotations where (a.type ?? "").lowercased().contains("ink") {
-            inkCount += 1
-            let width = max(1.8, a.border?.lineWidth ?? 1) // 가는 선은 PencilKit 화면에서 일부가 흐리게 나와 최소 1.8
+            let width = max(1.2, a.border?.lineWidth ?? 1)
             var color = a.color
             if let raw = a.value(forAnnotationKey: .color) as? [NSNumber], raw.count >= 3 {
                 color = UIColor(red: CGFloat(truncating: raw[0]), green: CGFloat(truncating: raw[1]), blue: CGFloat(truncating: raw[2]), alpha: 1)
@@ -1306,7 +1327,6 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
             // a wide stroke is the highlighter's (AllEditor writes its see-through only in the appearance)
             let marker = width >= 8 || color.cgColor.alpha < 0.99
             var lists: [[CGPoint]] = []
-            // the ink list, whatever shape PDFKit hands it over in: arrays of numbers (x, y, x, y…) or of points
             if let raw = a.value(forAnnotationKey: .inklist) as? [Any] {
                 for item in raw {
                     var pts: [CGPoint] = []
@@ -1314,7 +1334,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
                         var nums: [CGFloat] = []
                         for e in l {
                             if let n = e as? NSNumber { nums.append(CGFloat(truncating: n)) }
-                            else if let v = e as? NSValue { let q = v.cgPointValue; pts.append(q) }
+                            else if let v = e as? NSValue { pts.append(v.cgPointValue) }
                         }
                         var k = 0
                         while k + 1 < nums.count { pts.append(CGPoint(x: nums[k], y: nums[k + 1])); k += 2 }
@@ -1334,27 +1354,68 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
                     if pts.count >= 2 { lists.append(pts) }
                 }
             }
-            guard !lists.isEmpty else { continue } // not understood: it stays on the page, PDFKit draws it as it is
             for pts in lists {
                 // PDF space (y up) → the canvas (the page's box, y down)
-                // PencilKit lightens a pen line the faster it was drawn: the time of each point follows the distance from the one before
-                // (a steady, slow 60 points per second), not a fixed step, or the long straight stretches between far apart points come out faint
-                var t: TimeInterval = 0
-                var prev = pts[0]
-                let points = pts.enumerated().map { (n, q) -> PKStrokePoint in
-                    if n > 0 { t += max(0.002, Double(hypot(q.x - prev.x, q.y - prev.y)) / 60) }
-                    prev = q
-                    return PKStrokePoint(location: CGPoint(x: q.x - b.minX, y: b.maxY - q.y), timeOffset: t,
-                                         size: CGSize(width: width, height: width), opacity: 1, force: 1, azimuth: 0, altitude: .pi / 2)
-                }
-                let ink = PKInk(.pen, color: color.withAlphaComponent(marker ? 0.4 : 1))
-                strokes.append(PKStroke(ink: ink, path: PKStrokePath(controlPoints: points, creationDate: Date())))
+                let points = pts.map { CGPoint(x: $0.x - b.minX, y: b.maxY - $0.y) }
+                out.append(InkItem(points: points, width: width, color: color, marker: marker, annotation: a))
             }
-            readCount += 1
-            page.removeAnnotation(a)
         }
+        return out
+    }
+
+    @objc private func eraseOwnInk(_ g: UILongPressGestureRecognizer) {
+        guard g.state == .began || g.state == .changed, tool == .eraser, let c = g.view as? PKCanvasView,
+              let v = importedViews[ObjectIdentifier(c)], let page = canvasPage[ObjectIdentifier(c)] else { return }
+        let p = g.location(in: v)
+        let reach = max(6, 14 / max(0.2, pdfView.scaleFactor))
+        var gone = Set<ObjectIdentifier>()
+        for s in v.strokes where !gone.contains(ObjectIdentifier(s.annotation)) {
+            let r = reach + s.width / 2
+            if s.points.contains(where: { hypot($0.x - p.x, $0.y - p.y) <= r }) { gone.insert(ObjectIdentifier(s.annotation)) }
+        }
+        guard !gone.isEmpty else { return }
+        for a in hiddenInk[ObjectIdentifier(page)] ?? [] where gone.contains(ObjectIdentifier(a)) { page.removeAnnotation(a) }
+        hiddenInk[ObjectIdentifier(page)]?.removeAll { gone.contains(ObjectIdentifier($0)) }
+        v.strokes = v.strokes.filter { !gone.contains(ObjectIdentifier($0.annotation)) }
+        markDirty(structural: false)
+    }
+
+    /// a page's own pen strokes drawn crisply by a view of their own (PencilKit draws some of them faint, PDFKit's own drawing of them is soft):
+    /// the annotations stay in the page, hidden, so that a save writes them back
+    private func showOwnInk(on c: PKCanvasView, page: PDFPage) {
+        let items = inkItems(of: page)
+        guard !items.isEmpty else { return }
+        for it in items { it.annotation.shouldDisplay = false }
+        var seen = Set<ObjectIdentifier>()
+        hiddenInk[ObjectIdentifier(page)] = items.map { $0.annotation }.filter { seen.insert(ObjectIdentifier($0)).inserted }
+        let v = ImportedInkView(frame: CGRect(origin: .zero, size: box(page).size))
+        v.strokes = items.map { ImportedInkView.Stroke(points: $0.points, width: $0.width, color: $0.color, marker: $0.marker, annotation: $0.annotation) }
+        c.insertSubview(v, at: 0)
+        importedViews[ObjectIdentifier(c)] = v
+        status.text = "이 쪽 필기 주석 \(hiddenInk[ObjectIdentifier(page)]?.count ?? 0)개를 그대로 표시"
+    }
+
+    /// a page's pen strokes (Ink annotations) taken into its canvas: drawn by PencilKit, erasable and movable; they go
+    private func takeInk(of page: PDFPage) -> PKDrawing {
+        guard page.rotation % 360 == 0 else { return PKDrawing() } // a turned page keeps its ink as it is
+        var strokes: [PKStroke] = []
+        var taking = Set<ObjectIdentifier>()
+        let all = inkItems(of: page)
+        for it in all {
+            // PencilKit lightens a pen line the faster it was drawn: the time of each point follows the distance from the one before
+            var t: TimeInterval = 0
+            var prev = it.points[0]
+            let points = it.points.enumerated().map { (n, q) -> PKStrokePoint in
+                if n > 0 { t += max(0.002, Double(hypot(q.x - prev.x, q.y - prev.y)) / 60) }
+                prev = q
+                return PKStrokePoint(location: q, timeOffset: t, size: CGSize(width: it.width, height: it.width), opacity: 1, force: 1, azimuth: 0, altitude: .pi / 2)
+            }
+            let ink = PKInk(.pen, color: it.color.withAlphaComponent(it.marker ? 0.4 : 1))
+            strokes.append(PKStroke(ink: ink, path: PKStrokePath(controlPoints: points, creationDate: Date())))
+            taking.insert(ObjectIdentifier(it.annotation))
+        }
+        for it in all where taking.remove(ObjectIdentifier(it.annotation)) != nil { page.removeAnnotation(it.annotation) }
         taken.insert(ObjectIdentifier(page))
-        if inkCount > 0 { status.text = "이 쪽 필기 주석 \(inkCount)개 중 \(readCount)개를 읽어 \(strokes.count)획으로 표시" }
         return PKDrawing(strokes: strokes)
     }
 
@@ -1409,7 +1470,9 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
             }
             let url = URL(fileURLWithPath: path)
             let aside = FileManager.default.temporaryDirectory.appendingPathComponent("ae-\(UUID().uuidString)-\(url.lastPathComponent)")
+            for list in hiddenInk.values { for a in list { a.shouldDisplay = true } } // the file keeps them visible
             var ok = doc.write(to: aside)
+            for list in hiddenInk.values { for a in list { a.shouldDisplay = false } }
             let tw = CACurrentMediaTime()
             if ok {
                 do { try AEPdfNative.replace(aside, url, coordinated: coordinated) } catch {
@@ -1571,5 +1634,35 @@ extension NoteController {
         o.onDuplicate = { [weak self] page in self?.duplicatePage(page) }
         o.onRemove = { [weak self] page in self?.removePageNow(page) }
         presentPanel(o)
+    }
+}
+
+
+/// a page's own pen strokes, drawn with Core Graphics at the scale the page is shown at: sharp, in their own colors
+final class ImportedInkView: UIView {
+    struct Stroke { let points: [CGPoint]; let width: CGFloat; let color: UIColor; let marker: Bool; let annotation: PDFAnnotation }
+    var strokes: [Stroke] = [] { didSet { setNeedsDisplay() } }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        isUserInteractionEnabled = false
+        contentMode = .redraw
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override func draw(_ rect: CGRect) {
+        guard let ctx = UIGraphicsGetCurrentContext() else { return }
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.round)
+        for s in strokes where s.points.count >= 2 {
+            ctx.setStrokeColor(s.color.withAlphaComponent(s.marker ? 0.4 : 1).cgColor)
+            ctx.setLineWidth(s.width)
+            ctx.beginPath()
+            ctx.move(to: s.points[0])
+            for q in s.points.dropFirst() { ctx.addLine(to: q) }
+            ctx.strokePath()
+        }
     }
 }
