@@ -16,11 +16,15 @@ final class ZoomWritingView: UIView, PKCanvasViewDelegate {
     /// the frame moved: the page draws it
     var windowChanged: (CGRect) -> Void = { _ in }
     var onClose: () -> Void = {}
+    /// the grip on the bar dragged: the strip's height changes (vertical move of the finger, and the state of the drag)
+    var onResize: (CGFloat, UIGestureRecognizer.State) -> Void = { _, _ in }
 
     private let background = UIImageView()
     let canvas = PKCanvasView()
     private let bar = UIView()
     private var margin: CGFloat = 24
+
+    @objc private func gripDragged(_ g: UIPanGestureRecognizer) { onResize(g.translation(in: self).y, g.state) }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -66,6 +70,8 @@ final class ZoomWritingView: UIView, PKCanvasViewDelegate {
         let grip = UIView(); grip.backgroundColor = UIColor(white: 0.85, alpha: 1); grip.layer.cornerRadius = 2.5
         grip.translatesAutoresizingMaskIntoConstraints = false
         bar.addSubview(grip)
+        let drag = UIPanGestureRecognizer(target: self, action: #selector(gripDragged(_:)))
+        bar.addGestureRecognizer(drag)
         NSLayoutConstraint.activate([
             left.leadingAnchor.constraint(equalTo: bar.leadingAnchor, constant: 24), left.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
             right.trailingAnchor.constraint(equalTo: bar.trailingAnchor, constant: -24), right.centerYAnchor.constraint(equalTo: bar.centerYAnchor),

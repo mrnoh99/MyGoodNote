@@ -106,7 +106,14 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
     private var hiddenText: [ObjectIdentifier: [PDFAnnotation]] = [:]
     private var ownTexts: [ObjectIdentifier: [ImportedInkView.TextItem]] = [:]
     private var ownParsed = Set<ObjectIdentifier>()
-    private var textFont: UIFont { UIFont(name: "AppleSDGothicNeo-Medium", size: 16) ?? UIFont.systemFont(ofSize: 16, weight: .medium) }
+    private var textFont: UIFont { textFont(size: 16, bold: false) }
+    private func textFont(size: CGFloat, bold: Bool) -> UIFont {
+        UIFont(name: bold ? "AppleSDGothicNeo-Bold" : "AppleSDGothicNeo-Medium", size: size) ?? UIFont.systemFont(ofSize: size, weight: bold ? .bold : .medium)
+    }
+    private var textMover: [ObjectIdentifier: UILongPressGestureRecognizer] = [:]
+    private var zoomHeight: NSLayoutConstraint!
+    private var zoomHeightStart: CGFloat = 330
+    private var movingText: (item: ImportedInkView.TextItem, start: CGPoint, moved: Bool)?
     private var dirty = false
     /// a change the quick save cannot write (pages added, moved, turned or deleted, bookmarks, text marks, text boxes)
     private var structural = false
@@ -296,7 +303,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
             icon("chevron.left", "홈", #selector(closeTapped)),
             icon("square.grid.2x2", "페이지 목록", #selector(thumbsTapped)),
             icon("magnifyingglass", "검색", #selector(searchTapped)),
-            icon("square.and.arrow.up", "공유", #selector(shareTapped)),
+            exportButton(),
             icon("mic", "받아쓰기", #selector(micTapped)),
         ])
         ribbonRedundant = []
@@ -308,7 +315,8 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         more.showsMenuAsPrimaryAction = true
         status.textColor = UIColor(white: 0.85, alpha: 1)
         status.font = .systemFont(ofSize: 13)
-        let right = UIStackView(arrangedSubviews: [status, icon("arrow.uturn.backward", "실행 취소", #selector(undoTapped)),
+        let right = UIStackView(arrangedSubviews: [status, icon("tray.and.arrow.down", "저장", #selector(saveTapped)),
+                                                   icon("arrow.uturn.backward", "실행 취소", #selector(undoTapped)),
                                                    icon("arrow.uturn.forward", "다시 실행", #selector(redoTapped)),
                                                    bookmarkButton(), icon("doc.badge.plus", "페이지 추가", #selector(addPageTapped)), write, more])
         for r in [left, right] { r.axis = .horizontal; r.alignment = .center; r.spacing = 4; r.translatesAutoresizingMaskIntoConstraints = false; nav.addSubview(r) }
@@ -677,6 +685,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         let ink = writing && inking
         for c in canvases.values { c.tool = t; c.isUserInteractionEnabled = ink; c.drawingPolicy = pencilOnly ? .pencilOnly : .anyInput }
         for er in ownEraser.values { configureEraser(er) }
+        for mv in textMover.values { configureEraser(mv) }
         if takesInkNow {
             for (id, c) in canvases {
                 guard let page = canvasPage[ObjectIdentifier(c)], !taken.contains(id) else { continue }
@@ -715,6 +724,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         if tool != .pen && tool != .marker { tool = .pen }
         let z = ZoomWritingView()
         z.translatesAutoresizingMaskIntoConstraints = false
+        zoomHeight = z.heightAnchor.constraint(equalToConstant: zoomHeight?.constant ?? 330)
         zoomPage = page
         z.pageBox = { [weak self] in
             guard let self, let p = self.zoomPage else { return .zero }
@@ -736,8 +746,15 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         pdfBottom = pdfView.bottomAnchor.constraint(equalTo: z.topAnchor)
         NSLayoutConstraint.activate([
             z.leadingAnchor.constraint(equalTo: view.leadingAnchor), z.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            z.bottomAnchor.constraint(equalTo: view.bottomAnchor), z.heightAnchor.constraint(equalToConstant: 330), pdfBottom,
+            z.bottomAnchor.constraint(equalTo: view.bottomAnchor), zoomHeight, pdfBottom,
         ])
+        z.onResize = { [weak self] dy, state in
+            guard let self else { return }
+            if state == .began { self.zoomHeightStart = self.zoomHeight.constant }
+            let maxH = max(240, self.view.bounds.height * 0.65)
+            self.zoomHeight.constant = min(maxH, max(200, self.zoomHeightStart - dy))
+            self.view.layoutIfNeeded()
+        }
         zoomView = z
         view.layoutIfNeeded()
         z.start(on: page)
@@ -897,10 +914,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
                 self.pencilOnly.toggle(); self.applyTool()
             },
         ])
-        let document = UIMenu(title: "문서", options: .displayInline, children: [
-            UIAction(title: "저장", image: UIImage(systemName: "square.and.arrow.down")) { [weak self] _ in self?.save { _ in } },
-        ])
-        return [pageItems, tools, settings, document]
+        return [pageItems, tools, settings]
     }
 
     private func setDirection(_ d: PDFDisplayDirection) {
@@ -1050,18 +1064,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         parseOwn(page)
         // a tap on a text box already there: take it off
         if let hit = ownTexts[ObjectIdentifier(page)]?.last(where: { $0.annotation.bounds.contains(p) }) {
-            let d = UIAlertController(title: "글상자", message: hit.text, preferredStyle: .alert)
-            d.addAction(UIAlertAction(title: "취소", style: .cancel))
-            d.addAction(UIAlertAction(title: "지우기", style: .destructive) { [weak self] _ in
-                guard let self else { return }
-                let id = ObjectIdentifier(page)
-                page.removeAnnotation(hit.annotation)
-                self.hiddenText[id]?.removeAll { $0 === hit.annotation }
-                self.ownTexts[id]?.removeAll { $0.annotation === hit.annotation }
-                if let c = self.canvases[id] { self.refreshOwnView(c, page) }
-                self.markDirty()
-            })
-            present(d, animated: true)
+            editText(hit, on: page, from: at)
             return
         }
         holdPage() // the keyboard comes and goes: the page stays where it is
@@ -1123,6 +1126,81 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         markDirty()
         status.text = "\(other.pageCount)쪽을 가져왔습니다"
         pageChanged()
+    }
+
+    @objc private func saveTapped() {
+        status.text = "저장 중…"
+        save { [weak self] ok in if ok { self?.status.text = "저장됨" } }
+    }
+
+    /// the export button: the file as it is (strokes as annotations: other apps can edit them), the pages with everything burnt in (looks the same
+    /// in any app), the page on screen as a picture
+    private func exportButton() -> UIButton {
+        let b = icon("square.and.arrow.up", "내보내기", #selector(noop))
+        b.menu = UIMenu(title: "내보내기", children: [
+            UIAction(title: "PDF · 필기 포함 (편집 가능)", subtitle: "필기가 주석으로 남습니다", image: UIImage(systemName: "doc.text")) { [weak self] _ in self?.shareTapped() },
+            UIAction(title: "PDF · 병합 (보기용)", subtitle: "필기를 쪽에 합쳐 어디서나 똑같이 보입니다", image: UIImage(systemName: "doc.on.doc")) { [weak self] _ in self?.exportFlat() },
+            UIAction(title: "현재 쪽 이미지 (PNG)", image: UIImage(systemName: "photo")) { [weak self] _ in self?.exportPageImage() },
+        ])
+        b.showsMenuAsPrimaryAction = true
+        return b
+    }
+
+    private func presentShare(_ items: [Any]) {
+        let vc = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        vc.popoverPresentationController?.sourceView = top
+        vc.popoverPresentationController?.sourceRect = CGRect(x: 120, y: top.bounds.height - 60, width: 1, height: 1)
+        present(vc, animated: true)
+    }
+
+    /// the saved file's pages drawn one by one with their annotations: a PDF with the strokes and text boxes burnt into the pages
+    private func exportFlat() {
+        status.text = "내보내는 중…"
+        save { [weak self] ok in
+            guard let self, ok else { return }
+            let src = URL(fileURLWithPath: self.path)
+            let name = src.deletingPathExtension().lastPathComponent + " (병합).pdf"
+            let out = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+            DispatchQueue.global(qos: .userInitiated).async {
+                guard let d = PDFDocument(url: src) else { DispatchQueue.main.async { self.status.text = "내보내기 실패" }; return }
+                let renderer = UIGraphicsPDFRenderer(bounds: CGRect(x: 0, y: 0, width: 612, height: 792))
+                try? renderer.writePDF(to: out) { ctx in
+                    for n in 0..<d.pageCount {
+                        guard let page = d.page(at: n) else { continue }
+                        var b = page.bounds(for: .cropBox)
+                        if page.rotation % 180 != 0 { b = CGRect(x: 0, y: 0, width: b.height, height: b.width) }
+                        ctx.beginPage(withBounds: CGRect(origin: .zero, size: b.size), pageInfo: [:])
+                        let cg = ctx.cgContext
+                        cg.saveGState()
+                        cg.translateBy(x: 0, y: b.height)
+                        cg.scaleBy(x: 1, y: -1)
+                        page.draw(with: .cropBox, to: cg)
+                        cg.restoreGState()
+                    }
+                }
+                DispatchQueue.main.async { self.status.text = ""; self.presentShare([out]) }
+            }
+        }
+    }
+
+    private func exportPageImage() {
+        guard let page = pdfView.currentPage else { return }
+        status.text = "내보내는 중…"
+        save { [weak self] ok in
+            guard let self, ok, let d = PDFDocument(url: URL(fileURLWithPath: self.path)), let p = d.page(at: self.doc.index(for: page)) else { return }
+            let b = p.bounds(for: .cropBox)
+            let img = UIGraphicsImageRenderer(size: b.size, format: { let f = UIGraphicsImageRendererFormat(); f.scale = 3; return f }()).image { ctx in
+                UIColor.white.set(); ctx.fill(CGRect(origin: .zero, size: b.size))
+                let cg = ctx.cgContext
+                cg.translateBy(x: 0, y: b.height); cg.scaleBy(x: 1, y: -1)
+                p.draw(with: .cropBox, to: cg)
+            }
+            guard let data = img.pngData() else { return }
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(URL(fileURLWithPath: self.path).deletingPathExtension().lastPathComponent + " \(self.doc.index(for: page) + 1)쪽.png")
+            try? data.write(to: url)
+            self.status.text = ""
+            self.presentShare([url])
+        }
     }
 
     @objc private func shareTapped() {
@@ -1293,6 +1371,14 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         configureEraser(er)
         c.addGestureRecognizer(er)
         ownEraser[ObjectIdentifier(c)] = er
+        let mv = UILongPressGestureRecognizer(target: self, action: #selector(moveOwnText(_:)))
+        mv.minimumPressDuration = 0
+        mv.allowableMovement = .greatestFiniteMagnitude
+        mv.cancelsTouchesInView = false
+        mv.delegate = self
+        configureEraser(mv)
+        c.addGestureRecognizer(mv)
+        textMover[ObjectIdentifier(c)] = mv
         c.delegate = self
         canvases[id] = c
         canvasPage[ObjectIdentifier(c)] = page
@@ -1308,6 +1394,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         canvasPage[ObjectIdentifier(c)] = nil
         importedViews[ObjectIdentifier(c)] = nil
         ownEraser[ObjectIdentifier(c)] = nil
+        textMover[ObjectIdentifier(c)] = nil
     }
 
     // the pen layer drawn at the zoom the page is shown at (it was drawn at the page's own size and stretched: blurry)
@@ -1412,7 +1499,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
     /// the eraser over the page's own strokes listens only while the eraser is the tool, and only to the touches that write (the pencil; a finger too if it writes):
     /// a finger that scrolls is left alone
     private func configureEraser(_ er: UILongPressGestureRecognizer) {
-        er.isEnabled = writing && tool == .eraser
+        er.isEnabled = writing && (textMover.values.contains { $0 === er } ? tool == .lasso : tool == .eraser)
         let pencil = NSNumber(value: UITouch.TouchType.pencil.rawValue), finger = NSNumber(value: UITouch.TouchType.direct.rawValue)
         er.allowedTouchTypes = pencilOnly ? [pencil] : [finger, pencil]
         if !er.isEnabled { pdfScroll?.isScrollEnabled = true }
@@ -1522,6 +1609,92 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
     private func showOwnInk(on c: PKCanvasView, page: PDFPage) {
         parseOwn(page)
         refreshOwnView(c, page)
+    }
+
+    /// the text box's format sheet: the text, size, bold, color, alignment, and taking it off
+    private func editText(_ item: ImportedInkView.TextItem, on page: PDFPage, from at: CGPoint) {
+        let bold = item.font.fontName.lowercased().contains("bold")
+        let vc = TextFormatController(format: TextFormat(text: item.text, size: item.font.pointSize, bold: bold, color: item.color, alignment: item.alignment),
+                                      colors: penColors)
+        var current = item
+        vc.onChange = { [weak self] f in
+            guard let self else { return }
+            current = self.applyTextFormat(current, on: page, f)
+        }
+        vc.onDelete = { [weak self] in
+            guard let self else { return }
+            let id = ObjectIdentifier(page)
+            page.removeAnnotation(current.annotation)
+            self.hiddenText[id]?.removeAll { $0 === current.annotation }
+            self.ownTexts[id]?.removeAll { $0.annotation === current.annotation }
+            if let c = self.canvases[id] { self.refreshOwnView(c, page) }
+            self.markDirty()
+        }
+        vc.modalPresentationStyle = .popover
+        vc.preferredContentSize = CGSize(width: 380, height: 430)
+        vc.popoverPresentationController?.sourceView = pdfView
+        vc.popoverPresentationController?.sourceRect = CGRect(x: at.x, y: at.y, width: 1, height: 1)
+        present(vc, animated: true)
+    }
+
+    /// the text box changed to the format: its annotation and what the page's view draws
+    private func applyTextFormat(_ item: ImportedInkView.TextItem, on page: PDFPage, _ f: TextFormat) -> ImportedInkView.TextItem {
+        let id = ObjectIdentifier(page)
+        let b = box(page)
+        let a = item.annotation
+        let font = textFont(size: f.size, bold: f.bold)
+        let width = max(60, a.bounds.width)
+        let h = ceil((f.text as NSString).boundingRect(with: CGSize(width: width - 12, height: 4000), options: [.usesLineFragmentOrigin], attributes: [.font: font], context: nil).height) + 8
+        let top = a.bounds.maxY
+        a.contents = f.text
+        a.font = font
+        a.fontColor = f.color
+        a.alignment = f.alignment
+        a.bounds = CGRect(x: a.bounds.minX, y: top - h, width: width, height: h)
+        let r = a.bounds
+        let new = ImportedInkView.TextItem(rect: CGRect(x: r.minX - b.minX, y: b.maxY - r.maxY, width: r.width, height: r.height), text: f.text, font: font,
+                                           color: f.color, alignment: f.alignment, annotation: a)
+        if let i = ownTexts[id]?.firstIndex(where: { $0.annotation === a }) { ownTexts[id]?[i] = new }
+        if let c = canvases[id] { refreshOwnView(c, page) }
+        markDirty()
+        return new
+    }
+
+    /// the lasso on a text box: dragging moves it, a tap opens its format sheet
+    @objc private func moveOwnText(_ g: UILongPressGestureRecognizer) {
+        guard let c = g.view as? PKCanvasView, let page = canvasPage[ObjectIdentifier(c)] else { return }
+        let id = ObjectIdentifier(page)
+        let p = g.location(in: c)
+        switch g.state {
+        case .began:
+            guard tool == .lasso, let hit = ownTexts[id]?.last(where: { $0.rect.contains(p) }) else { movingText = nil; return }
+            movingText = (hit, p, false)
+            pdfScroll?.isScrollEnabled = false
+        case .changed:
+            guard var m = movingText, let v = importedViews[ObjectIdentifier(c)] else { return }
+            let dx = p.x - m.start.x, dy = p.y - m.start.y
+            if hypot(dx, dy) > 4 { m.moved = true; movingText = m }
+            guard m.moved else { return }
+            let moved = ImportedInkView.TextItem(rect: m.item.rect.offsetBy(dx: dx, dy: dy), text: m.item.text, font: m.item.font, color: m.item.color, alignment: m.item.alignment, annotation: m.item.annotation)
+            v.texts = (ownTexts[id] ?? []).map { $0.annotation === m.item.annotation ? moved : $0 }
+        case .ended, .cancelled, .failed:
+            pdfScroll?.isScrollEnabled = true
+            guard let m = movingText else { return }
+            movingText = nil
+            if g.state == .ended, m.moved {
+                let b = box(page)
+                let dx = p.x - m.start.x, dy = p.y - m.start.y
+                let r = m.item.rect.offsetBy(dx: dx, dy: dy)
+                m.item.annotation.bounds = CGRect(x: r.minX + b.minX, y: b.maxY - r.maxY, width: r.width, height: r.height)
+                let new = ImportedInkView.TextItem(rect: r, text: m.item.text, font: m.item.font, color: m.item.color, alignment: m.item.alignment, annotation: m.item.annotation)
+                if let i = ownTexts[id]?.firstIndex(where: { $0.annotation === m.item.annotation }) { ownTexts[id]?[i] = new }
+                markDirty()
+            } else if g.state == .ended {
+                editText(m.item, on: page, from: g.location(in: pdfView))
+            }
+            if let c = canvases[id] { refreshOwnView(c, page) }
+        default: break
+        }
     }
 
     /// the page's own strokes and text boxes read once from its annotations; the annotations are hidden (they stay in the page so that a save writes them back)
@@ -1884,4 +2057,81 @@ final class PencilTouchHold: UIGestureRecognizer {
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) { began() }
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) { ended() }
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) { ended() }
+}
+
+
+struct TextFormat { var text: String; var size: CGFloat; var bold: Bool; var color: UIColor; var alignment: NSTextAlignment }
+
+/// the text box's format sheet: the text, size, bold, color, alignment; changes go through at once
+final class TextFormatController: UIViewController, UITextViewDelegate {
+    var onChange: (TextFormat) -> Void = { _ in }
+    var onDelete: () -> Void = {}
+    private var format: TextFormat
+    private let colors: [UIColor]
+    private let textView = UITextView()
+    private let sizeLabel = UILabel()
+
+    init(format: TextFormat, colors: [UIColor]) {
+        self.format = format
+        self.colors = colors
+        super.init(nibName: nil, bundle: nil)
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+        textView.text = format.text
+        textView.font = .systemFont(ofSize: 17)
+        textView.layer.borderColor = UIColor.separator.cgColor
+        textView.layer.borderWidth = 1
+        textView.layer.cornerRadius = 8
+        textView.delegate = self
+        let stepper = UIStepper()
+        stepper.minimumValue = 8; stepper.maximumValue = 96; stepper.stepValue = 1
+        stepper.value = Double(format.size)
+        stepper.addAction(UIAction { [weak self] a in
+            guard let self, let s = a.sender as? UIStepper else { return }
+            self.format.size = CGFloat(s.value); self.sizeLabel.text = "크기 \(Int(s.value))"; self.onChange(self.format)
+        }, for: .valueChanged)
+        sizeLabel.text = "크기 \(Int(format.size))"
+        let sizeRow = UIStackView(arrangedSubviews: [sizeLabel, UIView(), stepper]); sizeRow.alignment = .center
+        let bold = UISwitch(); bold.isOn = format.bold
+        bold.addAction(UIAction { [weak self] a in
+            guard let self, let s = a.sender as? UISwitch else { return }
+            self.format.bold = s.isOn; self.onChange(self.format)
+        }, for: .valueChanged)
+        let boldLabel = UILabel(); boldLabel.text = "굵게"
+        let boldRow = UIStackView(arrangedSubviews: [boldLabel, UIView(), bold]); boldRow.alignment = .center
+        let align = UISegmentedControl(items: ["왼쪽", "가운데", "오른쪽"])
+        align.selectedSegmentIndex = format.alignment == .center ? 1 : (format.alignment == .right ? 2 : 0)
+        align.addAction(UIAction { [weak self] a in
+            guard let self, let s = a.sender as? UISegmentedControl else { return }
+            self.format.alignment = [NSTextAlignment.left, .center, .right][s.selectedSegmentIndex]; self.onChange(self.format)
+        }, for: .valueChanged)
+        let colorRow = UIStackView(); colorRow.spacing = 10; colorRow.alignment = .center
+        for col in colors {
+            let b = UIButton(primaryAction: UIAction { [weak self] _ in
+                guard let self else { return }
+                self.format.color = col; self.onChange(self.format)
+                colorRow.arrangedSubviews.forEach { $0.layer.borderWidth = 1 }
+            })
+            b.backgroundColor = col; b.layer.cornerRadius = 15; b.layer.borderWidth = 1; b.layer.borderColor = UIColor.systemGray.cgColor
+            b.widthAnchor.constraint(equalToConstant: 30).isActive = true; b.heightAnchor.constraint(equalToConstant: 30).isActive = true
+            colorRow.addArrangedSubview(b)
+        }
+        let delete = UIButton(configuration: { var c = UIButton.Configuration.tinted(); c.title = "글상자 지우기"; c.baseForegroundColor = .systemRed; c.baseBackgroundColor = .systemRed; return c }(),
+                              primaryAction: UIAction { [weak self] _ in self?.onDelete(); self?.dismiss(animated: true) })
+        let stack = UIStackView(arrangedSubviews: [textView, sizeRow, boldRow, align, colorRow, delete])
+        stack.axis = .vertical; stack.spacing = 14
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 16),
+            stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 18), stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -18),
+            textView.heightAnchor.constraint(equalToConstant: 100),
+        ])
+    }
+
+    func textViewDidChange(_ tv: UITextView) { format.text = tv.text; onChange(format) }
 }
