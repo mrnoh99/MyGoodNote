@@ -552,10 +552,13 @@ final class ImportModel: ObservableObject {
         return t
     }
 
+    /// CP437(옛 DOS 문자표). Swift의 String.Encoding에는 없어서 Core Foundation의 번호로 만듭니다
+    static let cp437 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.dosLatinUS.rawValue)))
+
     /// 파일 앱이 한글 이름을 잘못 읽어 깨뜨린 경우(예: "ßäëßà┤…", CP437로 읽은 UTF-8)를 되돌리고, 한글을 NFC로 합칩니다
     static func fixName(_ s: String) -> String {
         var t = s
-        if s.unicodeScalars.contains(where: { $0.value > 127 }), let d = s.data(using: .dosLatinUS),
+        if s.unicodeScalars.contains(where: { $0.value > 127 }), let d = s.data(using: ImportModel.cp437),
            let u = String(data: d, encoding: .utf8), u != s, u.unicodeScalars.contains(where: { $0.value > 127 }) { t = u }
         return t.precomposedStringWithCanonicalMapping
     }
