@@ -142,12 +142,15 @@ extension GoodNotesConverter {
             doc = src
         } else {
             doc = PDFDocument()
+            // 같은 원본 쪽을 여러 쪽이 배경으로 쓰면 copy()한 쪽들이 주석을 함께 가져서 모든 쪽에 필기가 겹쳐 보임: 그런 쪽은 독립된 쪽으로 다시 그림
+            var usage: [String: Int] = [:]
+            for pl in plans { if let s = pl.src { usage["\(ObjectIdentifier(s).hashValue)-\(pl.index)", default: 0] += 1 } }
             for (n, pl) in plans.enumerated() {
                 if shouldStop() { r.notes.append("사용자가 이 문서를 건너뛰었습니다 (\(n)/\(plans.count)쪽까지 진행)"); return r }
                 if n % 20 == 0 { stepHandler("쪽 \(n + 1) / \(plans.count)") }
                 let page: PDFPage
                 if let src = pl.src, let sp = src.page(at: pl.index), let copy = sp.copy() as? PDFPage {
-                    page = copy
+                    page = (usage["\(ObjectIdentifier(src).hashValue)-\(pl.index)"] ?? 0) > 1 ? (independentCopy(of: sp) ?? copy) : copy
                 } else {
                     let blank = PDFPage()
                     blank.setBounds(CGRect(x: 0, y: 0, width: 595, height: 595 * pl.height / max(1, pl.width)), for: .mediaBox)

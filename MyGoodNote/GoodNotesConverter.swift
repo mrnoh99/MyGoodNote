@@ -183,6 +183,11 @@ enum GoodNotesConverter {
         } else {
             doc = PDFDocument()
             var lastBox = CGRect(x: 0, y: 0, width: 595, height: 842)
+            // 같은 원본 쪽을 여러 쪽이 배경으로 쓰면(빈 노트북 등) copy()한 쪽들이 주석을 함께 가져서, 모든 쪽에 모든 쪽의 필기가 겹쳐 보임: 그런 쪽은 따로 다시 그려 독립된 쪽으로 만듦
+            var usage: [String: Int] = [:]
+            for entry in order {
+                if let e = tpl[entry.template], let pn = e.page, pn >= 1, let src = source(e.file) { usage["\(ObjectIdentifier(src).hashValue)-\(pn)", default: 0] += 1 }
+            }
             for (idx, entry) in order.enumerated() {
                 let pid = entry.id, tid = entry.template
                 if shouldStop() { r.notes.append("사용자가 이 문서를 건너뛰었습니다 (\(idx)/\(order.count)쪽까지 진행)"); return r }
@@ -190,7 +195,7 @@ enum GoodNotesConverter {
                 let page: PDFPage
                 if let e = tpl[tid], let pn = e.page, pn >= 1, let src = source(e.file), let sp = src.page(at: pn - 1), let copy = sp.copy() as? PDFPage {
                     lastBox = sp.bounds(for: .mediaBox)
-                    page = copy
+                    page = (usage["\(ObjectIdentifier(src).hashValue)-\(pn)"] ?? 0) > 1 ? (independentCopy(of: sp) ?? copy) : copy
                 } else {
                     let blank = PDFPage()
                     blank.setBounds(lastBox, for: .mediaBox)
@@ -540,6 +545,25 @@ enum GoodNotesConverter {
     }
 
     // MARK: 그림 넣기
+
+    /// 쪽 내용을 그대로(벡터 유지) 다시 그려 만든, 주석을 다른 쪽과 나눠 갖지 않는 새 쪽
+    static func independentCopy(of page: PDFPage) -> PDFPage? {
+        guard let ref = page.pageRef else { return nil }
+        var box = page.bounds(for: .cropBox)
+        if page.rotation % 180 != 0 { box = CGRect(x: 0, y: 0, width: box.height, height: box.width) }
+        guard box.width > 0, box.height > 0 else { return nil }
+        let renderer = UIGraphicsPDFRenderer(bounds: CGRect(origin: .zero, size: box.size))
+        let data = renderer.pdfData { ctx in
+            ctx.beginPage()
+            let cg = ctx.cgContext
+            cg.translateBy(x: 0, y: box.height)
+            cg.scaleBy(x: 1, y: -1)
+            cg.concatenate(ref.getDrawingTransform(.cropBox, rect: CGRect(origin: .zero, size: box.size), rotate: 0, preserveAspectRatio: true))
+            cg.drawPDFPage(ref)
+        }
+        guard let np = PDFDocument(data: data)?.page(at: 0) else { return nil }
+        return (np.copy() as? PDFPage) ?? np
+    }
 
     /// 쪽 내용을 그대로(벡터 유지) 다시 그리고 그 위에 그림들을 얹은 새 쪽. 그림은 필기보다 아래에 놓입니다 (필기는 그 뒤에 주석으로 얹음).
     /// canvasWidth: 필기 좌표계의 쪽 너비 (없으면 쪽 너비의 11/6배). 돌려주는 값: (새 쪽, 놓은 그림 수)
