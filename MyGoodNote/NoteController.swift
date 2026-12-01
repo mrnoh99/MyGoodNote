@@ -751,6 +751,11 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
             guard let self, let p = self.zoomPage else { return PKDrawing() }
             return self.canvases[ObjectIdentifier(p)]?.drawing ?? self.drawings[ObjectIdentifier(p)] ?? PKDrawing()
         }
+        z.ownProvider = { [weak self] in
+            guard let self, let p = self.zoomPage else { return ([], []) }
+            let id = ObjectIdentifier(p)
+            return (self.ownInkModel[id] ?? [], self.ownTexts[id] ?? [])
+        }
         z.commit = { [weak self] strokes in if let self, let p = self.zoomPage { self.appendStrokes(strokes, to: p) } }
         z.windowChanged = { [weak self] r in
             guard let self, let p = self.zoomPage else { return }
@@ -1734,6 +1739,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
                                            color: f.color, alignment: f.alignment, annotation: a)
         if let i = ownTexts[id]?.firstIndex(where: { $0.annotation === a }) { ownTexts[id]?[i] = new }
         if let c = canvases[id] { refreshOwnView(c, page) }
+        zoomView?.refresh()
         markDirty()
         return new
     }

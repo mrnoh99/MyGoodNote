@@ -11,6 +11,8 @@ final class ZoomWritingView: UIView, PKCanvasViewDelegate {
     /// the page's box (crop box) and the page's ink as it is now
     var pageBox: () -> CGRect = { .zero }
     var inkProvider: () -> PKDrawing = { PKDrawing() }
+    /// the page's own strokes and text boxes (not in the canvas' drawing: the page draws them by a view of its own)
+    var ownProvider: () -> ([ImportedInkView.Stroke], [ImportedInkView.TextItem]) = { ([], []) }
     /// strokes written here, already in page points
     var commit: ([PKStroke]) -> Void = { _ in }
     /// the frame moved: the page draws it
@@ -155,11 +157,30 @@ final class ZoomWritingView: UIView, PKCanvasViewDelegate {
             g.saveGState()
             g.scaleBy(x: k, y: k)
             g.translateBy(x: -zoomRect.minX, y: -zoomRect.minY)
+            g.saveGState()
             // page points, y down → the PDF's y up
             g.translateBy(x: 0, y: box.height)
             g.scaleBy(x: 1, y: -1)
             g.translateBy(x: -box.minX, y: -box.minY)
             page.draw(with: .cropBox, to: g)
+            g.restoreGState()
+            // the page's own strokes and text boxes (page points, y down)
+            let (strokes, texts) = ownProvider()
+            g.setLineCap(.round)
+            g.setLineJoin(.round)
+            for st in strokes where st.points.count >= 2 {
+                g.setStrokeColor(st.color.withAlphaComponent(st.marker ? 0.4 : 1).cgColor)
+                g.setLineWidth(st.width)
+                g.beginPath()
+                g.move(to: st.points[0])
+                for q in st.points.dropFirst() { g.addLine(to: q) }
+                g.strokePath()
+            }
+            for t in texts {
+                let para = NSMutableParagraphStyle()
+                para.alignment = t.alignment
+                (t.text as NSString).draw(in: t.rect.insetBy(dx: 2, dy: 2), withAttributes: [.font: t.font, .foregroundColor: t.color, .paragraphStyle: para])
+            }
             g.restoreGState()
             ink.image(from: zoomRect, scale: max(1, k * UIScreen.main.scale)).draw(in: CGRect(origin: .zero, size: size))
         }
