@@ -121,6 +121,7 @@ enum GoodNotesConverter {
 
         var unsupported: [String: Int] = [:]
         var inkFailed = 0
+        var firstInkIdx: Int?   // 저장 뒤 확인할 쪽: 필기가 처음 있는 쪽
 
         // 끝맺음: 한 줄 요약과 읽지 못한 것들을 알림
         func finish(pages: Int, how: String) -> Result {
@@ -175,6 +176,7 @@ enum GoodNotesConverter {
                     unsupported["이미지 읽기 실패", default: 0] += ink.images.count - placed
                     if let np { src.removePage(at: idx); src.insert(np, at: idx); p = np; r.images += placed }
                 }
+                if firstInkIdx == nil, ink.strokes.contains(where: { $0.points.count >= 2 }) { firstInkIdx = idx }
                 r.strokes += addInk(ink.strokes, to: p); r.texts += addTexts(ink.texts, to: p)
             }
             doc = src
@@ -209,6 +211,7 @@ enum GoodNotesConverter {
                 }
                 doc.insert(target, at: doc.pageCount)
                 if let ink {
+                    if firstInkIdx == nil, ink.strokes.contains(where: { $0.points.count >= 2 }) { firstInkIdx = idx }
                     r.strokes += addInk(ink.strokes, to: target)
                     r.texts += addTexts(ink.texts, to: target)
                 }
@@ -220,7 +223,20 @@ enum GoodNotesConverter {
             return r
         }
         guard wrote else { r.notes.append("PDF를 저장하지 못했습니다."); return r }
+        if let i = firstInkIdx { r.dumps.append(inkProbe(out, page: i)) }
         return finish(pages: doc.pageCount, how: r.blanks > 0 ? " (빈 쪽 \(r.blanks)개 포함)" : "")
+    }
+
+    /// 저장한 PDF를 다시 열어 그 쪽의 필기 주석을 확인한 내용 (진단용)
+    static func inkProbe(_ url: URL, page: Int) -> String {
+        guard let d = PDFDocument(url: url), let p = d.page(at: page) else { return "검증: 저장한 PDF를 다시 열지 못했습니다" }
+        let inks = p.annotations.filter { $0.type == "Ink" }
+        guard let a = inks.first else { return "검증: \(page + 1)쪽에 필기 주석이 없습니다 (주석 \(p.annotations.count)개)" }
+        var first = ""
+        if let raw = a.value(forAnnotationKey: .inklist) as? [[NSNumber]], let l = raw.first, l.count >= 4 { first = " 첫 점 (\(l[0]), \(l[1])) (\(l[2]), \(l[3]))" }
+        let c = a.color.cgColor.components ?? []
+        let b = p.bounds(for: .cropBox)
+        return "검증: \(page + 1)쪽 필기 주석 \(inks.count)개, 쪽 \(Int(b.width))x\(Int(b.height)) 회전 \(p.rotation), 첫 주석 영역 \(Int(a.bounds.minX)),\(Int(a.bounds.minY)) \(Int(a.bounds.width))x\(Int(a.bounds.height)) 굵기 \(String(format: "%.2f", a.border?.lineWidth ?? -1)) 색 \(c.map { String(format: "%.2f", Double($0)) }.joined(separator: ","))" + first
     }
 
     private final class WriteResult { var ok = false }

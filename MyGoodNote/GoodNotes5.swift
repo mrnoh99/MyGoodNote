@@ -170,6 +170,7 @@ extension GoodNotesConverter {
             return r
         }
         guard wrote else { r.notes.append("PDF를 저장하지 못했습니다."); return r }
+        if let i = plans.firstIndex(where: { $0.ink.contains(where: { $0.points.count >= 2 }) }) { r.dumps.append(inkProbe(out, page: i)) }
         return finish(pages: doc.pageCount, how: r.blanks > 0 ? " (빈 쪽 \(r.blanks)개 포함)" : "")
     }
 
