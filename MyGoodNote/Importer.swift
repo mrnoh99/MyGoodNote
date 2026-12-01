@@ -26,6 +26,9 @@ final class ImportModel: ObservableObject {
     @Published var finished = false
     @Published var status = ""
     @Published var found = 0
+    /// 가져올 문서의 전체 개수 (폴더를 고른 경우에만 미리 압니다. 0이면 모름)
+    @Published var total = 0
+    @Published var skipped = 0
     @Published var copied = 0
     @Published var duplicates = 0
     @Published var failed = 0
@@ -39,7 +42,8 @@ final class ImportModel: ObservableObject {
     /// 가져올 파일 하나를 넘겨주는 함수: (파일, 가져온 뒤의 상대 경로, 이 앱이 만든 임시 파일인지)
     typealias Emit = (_ url: URL, _ rel: String, _ owned: Bool) -> Void
 
-    /// 폴더: 안의 PDF와 GoodNotes 문서(.goodnotes)를 폴더 구조 그대로
+    /// 폴더: 안의 PDF와 GoodNotes 문서(.goodnotes)를 폴더 구조 그대로. 압축을 풀어 둔 트리를 고르는 것이 이 경우입니다.
+    /// 이미 가져와 같은 자리에 있는 문서는 다시 변환하지 않고 건너뛰므로, 중간에 멈췄거나 다시 고르면 이어서 갑니다.
     func run(folder: URL, library: Library) {
         let scoped = folder.startAccessingSecurityScopedResource()
         let work = FileManager.default.temporaryDirectory.appendingPathComponent("gn-\(UUID().uuidString)")
@@ -47,18 +51,47 @@ final class ImportModel: ObservableObject {
             if scoped { folder.stopAccessingSecurityScopedResource() }
             try? FileManager.default.removeItem(at: work)
         }) { [weak self] emit in
-            for f in ImportModel.scan(folder) { emit(f.url, f.rel, false) }
-            // 폴더 안의 GoodNotes 문서(.goodnotes): 원본은 건드리지 않고 임시 폴더에 복사해서 변환
+            guard let self else { return }
+            self.say("폴더를 훑는 중…")
             let base = folder.resolvingSymlinksInPath().path
+            func rel(_ u: URL) -> String {
+                let p = u.resolvingSymlinksInPath().path
+                return p.hasPrefix(base + "/") ? String(p.dropFirst(base.count + 1)) : u.lastPathComponent
+            }
+            // 1) 전체 목록: PDF와 GoodNotes 문서
+            let pdfs = ImportModel.scan(folder)
+            var docs: [(url: URL, rel: String)] = []
             if let e = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: [.isDirectoryKey], options: []) {
                 for case let u as URL in e where u.pathExtension.lowercased() == "goodnotes" {
                     e.skipDescendants()
-                    let p = u.resolvingSymlinksInPath().path
-                    let rel = p.hasPrefix(base + "/") ? String(p.dropFirst(base.count + 1)) : u.lastPathComponent
-                    self?.convertCopy(of: u, rel: rel, work: work, emit: emit)
+                    let name = u.lastPathComponent
+                    if name.hasPrefix(".") || u.pathComponents.contains("__MACOSX") { continue }
+                    docs.append((u, rel(u)))
                 }
             }
+            docs.sort { $0.rel.localizedStandardCompare($1.rel) == .orderedAscending }
+            let all = pdfs.count + docs.count
+            DispatchQueue.main.async { self.total = all }
+            if all == 0 { self.note("선택한 폴더에서 PDF나 GoodNotes 문서(.goodnotes)를 찾지 못했습니다.") ; return }
+            // 2) 하나씩 (문서마다 임시 폴더에 복사 → 변환 → 가져오기)
+            var n = 0
+            for f in pdfs { n += 1; self.say("\(n) / \(all)  \(f.rel)"); emit(f.url, f.rel, false) }
+            for d in docs {
+                n += 1
+                let relPDF = ((d.rel as NSString).deletingPathExtension) + ".pdf"
+                if ImportModel.alreadyImported(relPDF) {
+                    DispatchQueue.main.async { self.skipped += 1 }
+                    continue
+                }
+                self.say("\(n) / \(all)  \(d.rel)")
+                autoreleasepool { self.convertCopy(of: d.url, rel: d.rel, work: work, emit: emit) }
+            }
         }
+    }
+
+    /// 지난번에 가져와 같은 이름으로 이미 있는 파일인지
+    static func alreadyImported(_ relPDF: String) -> Bool {
+        FileManager.default.fileExists(atPath: Library.folder.appendingPathComponent(ImportModel.folderName).appendingPathComponent(relPDF).path)
     }
 
     /// PDF 파일, .goodnotes 문서, 압축 파일(.zip). 압축 파일은 문서 하나씩 풀어 변환하고 바로 지웁니다(2GB가 넘어도 임시 공간을 적게 씁니다).
@@ -90,7 +123,6 @@ final class ImportModel: ObservableObject {
         let dir = work.appendingPathComponent(UUID().uuidString)
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         let name = source.lastPathComponent
-        say("변환 중… \(rel)")
         var coordError: NSError?
         var copyError: Error?
         NSFileCoordinator().coordinate(readingItemAt: source, options: [], error: &coordError) { u in
@@ -213,7 +245,7 @@ final class ImportModel: ObservableObject {
     private func start(library: Library, release: @escaping () -> Void, producer: @escaping (@escaping Emit) -> Void) {
         guard !running else { return }
         running = true; finished = false
-        found = 0; copied = 0; duplicates = 0; failed = 0; pairs = []; messages = []
+        found = 0; total = 0; skipped = 0; copied = 0; duplicates = 0; failed = 0; pairs = []; messages = []
         status = "시작하는 중…"
         UIApplication.shared.isIdleTimerDisabled = true // 오래 걸려도 화면이 꺼지지 않게
         let target = Library.folder.appendingPathComponent(ImportModel.folderName)
@@ -414,14 +446,16 @@ struct ImportSheet: View {
                     Divider()
                     Text("GoodNotes에서 가져오기").font(.headline)
                     DisclosureGroup(isExpanded: $showHelp) { help } label: { Text("GoodNotes에서 PDF로 내보내는 방법").font(.subheadline.bold()) }
-                    Text("내보낸 PDF(또는 GoodNotes 4 .goodnotes 문서)가 들어 있는 폴더, 또는 그것을 묶은 압축 파일(zip)을 고르면 하위 폴더 구조까지 그대로 가져옵니다. 내용이 완전히 같은 파일은 한 벌만 남기고, 원본 파일은 지우지 않습니다.")
+                    Text("압축을 풀어 둔 폴더(PDF나 GoodNotes 4 .goodnotes 문서가 들어 있는 트리)를 고르면 앱이 하위 폴더까지 읽어 들여 폴더 구조 그대로 가져옵니다. 압축 파일(zip)을 직접 고를 수도 있습니다. 내용이 완전히 같은 파일은 한 벌만 남기고, 원본 파일은 지우지 않습니다.")
                         .font(.subheadline).foregroundStyle(.secondary)
 
                     if model.running || model.finished {
                         VStack(alignment: .leading, spacing: 6) {
-                            if model.running { ProgressView(value: Double(model.copied + model.duplicates + model.failed), total: Double(max(1, model.found))) }
+                            if model.running {
+                                if model.total > 0 { ProgressView(value: Double(min(model.total, model.copied + model.duplicates + model.failed + model.skipped)), total: Double(model.total)) } else { ProgressView() }
+                            }
                             Text(model.status).font(.footnote).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
-                            Text("찾은 PDF \(model.found)개 · 가져옴 \(model.copied)개 · 같은 파일이라 건너뜀 \(model.duplicates)개 · 실패 \(model.failed)개").font(.subheadline)
+                            Text((model.total > 0 ? "전체 \(model.total)개 · " : "") + "가져옴 \(model.copied)개 · 이미 가져와서 건너뜀 \(model.skipped)개 · 같은 파일이라 건너뜀 \(model.duplicates)개 · 실패 \(model.failed)개").font(.subheadline)
                         }
                     }
                     if !model.messages.isEmpty {
@@ -433,7 +467,7 @@ struct ImportSheet: View {
                     if !model.pairs.isEmpty { pairsView }
 
                     Button { pickingFolder = true } label: {
-                        Label(model.finished ? "다른 폴더 가져오기" : "PDF 폴더 선택", systemImage: "folder.badge.plus").frame(maxWidth: .infinity)
+                        Label(model.finished ? "다른 폴더 가져오기" : "폴더 선택 (PDF · GoodNotes 문서)", systemImage: "folder.badge.plus").frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent).controlSize(.large).disabled(model.running)
                     Button { pickingFiles = true } label: {
