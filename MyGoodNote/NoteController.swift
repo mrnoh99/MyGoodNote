@@ -1284,7 +1284,9 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         guard page.rotation % 360 == 0 else { return PKDrawing() } // a turned page keeps its ink as it is
         let b = box(page)
         var strokes: [PKStroke] = []
-        for a in page.annotations where a.type == "Ink" {
+        var inkCount = 0, readCount = 0
+        for a in page.annotations where (a.type ?? "").lowercased().contains("ink") {
+            inkCount += 1
             let width = max(0.5, a.border?.lineWidth ?? 1)
             var color = a.color
             if let raw = a.value(forAnnotationKey: .color) as? [NSNumber], raw.count >= 3 {
@@ -1293,14 +1295,23 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
             // a wide stroke is the highlighter's (AllEditor writes its see-through only in the appearance)
             let marker = width >= 8 || color.cgColor.alpha < 0.99
             var lists: [[CGPoint]] = []
-            if let raw = a.value(forAnnotationKey: .inklist) as? [[NSNumber]] {
-                for l in raw {
+            // the ink list, whatever shape PDFKit hands it over in: arrays of numbers (x, y, x, y…) or of points
+            if let raw = a.value(forAnnotationKey: .inklist) as? [Any] {
+                for item in raw {
                     var pts: [CGPoint] = []
-                    var k = 0
-                    while k + 1 < l.count { pts.append(CGPoint(x: CGFloat(truncating: l[k]), y: CGFloat(truncating: l[k + 1]))); k += 2 }
-                    lists.append(pts)
+                    if let l = item as? [Any] {
+                        var nums: [CGFloat] = []
+                        for e in l {
+                            if let n = e as? NSNumber { nums.append(CGFloat(truncating: n)) }
+                            else if let v = e as? NSValue { let q = v.cgPointValue; pts.append(q) }
+                        }
+                        var k = 0
+                        while k + 1 < nums.count { pts.append(CGPoint(x: nums[k], y: nums[k + 1])); k += 2 }
+                    }
+                    if pts.count >= 2 { lists.append(pts) }
                 }
-            } else {
+            }
+            if lists.isEmpty {
                 for p in a.paths ?? [] {
                     var pts: [CGPoint] = []
                     p.cgPath.applyWithBlock { el in
@@ -1309,10 +1320,11 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
                         switch e.type { case .moveToPoint, .addLineToPoint: n = 1; case .addQuadCurveToPoint: n = 2; case .addCurveToPoint: n = 3; default: n = 0 }
                         if n > 0 { let q = e.points[n - 1]; pts.append(CGPoint(x: q.x + a.bounds.minX, y: q.y + a.bounds.minY)) }
                     }
-                    lists.append(pts)
+                    if pts.count >= 2 { lists.append(pts) }
                 }
             }
-            for pts in lists where pts.count >= 2 {
+            guard !lists.isEmpty else { continue } // not understood: it stays on the page, PDFKit draws it as it is
+            for pts in lists {
                 // PDF space (y up) → the canvas (the page's box, y down)
                 let points = pts.enumerated().map { (n, q) in
                     PKStrokePoint(location: CGPoint(x: q.x - b.minX, y: b.maxY - q.y), timeOffset: TimeInterval(n) * 0.01,
@@ -1321,9 +1333,11 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
                 let ink = PKInk(.pen, color: color.withAlphaComponent(marker ? 0.4 : 1))
                 strokes.append(PKStroke(ink: ink, path: PKStrokePath(controlPoints: points, creationDate: Date())))
             }
+            readCount += 1
             page.removeAnnotation(a)
         }
         taken.insert(ObjectIdentifier(page))
+        if inkCount > 0 { status.text = "이 쪽 필기 주석 \(inkCount)개 중 \(readCount)개를 읽어 \(strokes.count)획으로 표시" }
         return PKDrawing(strokes: strokes)
     }
 
