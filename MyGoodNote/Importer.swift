@@ -30,6 +30,8 @@ final class ImportModel: ObservableObject {
     @Published var failed = 0
     /// 이름은 같지만 내용이 다른 파일 쌍: 사람이 확인해야 합니다
     @Published var pairs: [DupePair] = []
+    /// 압축 파일 안의 구성과 오류 (왜 안 됐는지 보이도록)
+    @Published var messages: [String] = []
 
     static let folderName = "GoodNotes 가져옴"
 
@@ -55,19 +57,26 @@ final class ImportModel: ObservableObject {
                 let name = f.deletingPathExtension().lastPathComponent
                 let dir = work.appendingPathComponent(UUID().uuidString)
                 DispatchQueue.main.async { self?.status = "압축 푸는 중… \(f.lastPathComponent)" }
-                do {
-                    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-                    // 조정된 읽기: iCloud에서 아직 받지 않은 압축 파일은 이때 내려받습니다
-                    var coordError: NSError?
-                    var unzipError: Error?
-                    NSFileCoordinator().coordinate(readingItemAt: f, options: [], error: &coordError) { u in
-                        do { try fm.unzipItem(at: u, to: dir) } catch { unzipError = error }
-                    }
-                    if let e = coordError ?? unzipError { throw e }
-                } catch {
-                    DispatchQueue.main.async { self?.failed += 1 }
-                    continue
+                try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                // 조정된 읽기: iCloud에서 아직 받지 않은 압축 파일은 이때 내려받습니다
+                var coordError: NSError?
+                var result: ZipResult?
+                NSFileCoordinator().coordinate(readingItemAt: f, options: [], error: &coordError) { u in
+                    result = ImportModel.extractPDFs(from: u, to: dir)
                 }
+                var lines: [String] = []
+                if let e = coordError { lines.append("읽지 못했습니다: \(e.localizedDescription)") }
+                if let r = result {
+                    let others = r.others.sorted { $0.value > $1.value }.map { "\($0.key.isEmpty ? "확장자 없음" : "." + $0.key) \($0.value)개" }.joined(separator: ", ")
+                    lines.append("PDF \(r.extracted)개를 풀었습니다" + (others.isEmpty ? "" : " · 그 밖의 파일: \(others)"))
+                    lines.append(contentsOf: r.errors.prefix(5))
+                    if r.errors.count > 5 { lines.append("…오류 \(r.errors.count)개") }
+                    if r.openFailed { DispatchQueue.main.async { self?.failed += 1 } }
+                    else if r.extracted == 0 { lines.append(".goodnotes 형식이거나 PDF가 없는 압축 파일입니다. GoodNotes에서 형식을 PDF로 다시 내보내세요.") }
+                }
+                let header = "\(f.lastPathComponent):"
+                DispatchQueue.main.async { self?.messages.append(([header] + lines).joined(separator: "\n  ")) }
+                if coordError != nil { DispatchQueue.main.async { self?.failed += 1 } }
                 out += ImportModel.scan(dir).map { (url: $0.url, rel: name + "/" + $0.rel) }
             }
             return out
@@ -77,7 +86,7 @@ final class ImportModel: ObservableObject {
     private func start(library: Library, release: @escaping () -> Void, list: @escaping () -> [(url: URL, rel: String)]) {
         guard !running else { return }
         running = true; finished = false
-        found = 0; copied = 0; duplicates = 0; failed = 0; pairs = []
+        found = 0; copied = 0; duplicates = 0; failed = 0; pairs = []; messages = []
         status = "파일을 찾는 중…"
         let target = Library.folder.appendingPathComponent(ImportModel.folderName)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -144,6 +153,36 @@ final class ImportModel: ObservableObject {
                 library.reload()
             }
         }
+    }
+
+    struct ZipResult { var extracted = 0; var others: [String: Int] = [:]; var errors: [String] = []; var openFailed = false }
+
+    /// zip 안의 PDF만 항목마다 꺼냅니다(다른 항목이 이상해도 PDF는 풀리도록). 폴더 구조는 그대로 두고, 경로의 .. 는 버립니다.
+    static func extractPDFs(from zip: URL, to dir: URL) -> ZipResult {
+        var r = ZipResult()
+        let archive: Archive
+        do { archive = try Archive(url: zip, accessMode: .read) } catch {
+            r.openFailed = true
+            r.errors.append("압축 파일을 열지 못했습니다: \(error.localizedDescription) (\((error as NSError).domain) \((error as NSError).code))")
+            return r
+        }
+        let fm = FileManager.default
+        for entry in archive where entry.type == .file {
+            let parts = entry.path.split(separator: "/").map(String.init).filter { $0 != "" && $0 != "." && $0 != ".." }
+            guard let last = parts.last else { continue }
+            if parts.contains("__MACOSX") || last.hasPrefix("._") { continue }
+            let ext = (last as NSString).pathExtension.lowercased()
+            guard ext == "pdf" else { r.others[ext, default: 0] += 1; continue }
+            let dest = parts.reduce(dir) { $0.appendingPathComponent($1) }
+            do {
+                try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+                _ = try archive.extract(entry, to: dest)
+                r.extracted += 1
+            } catch {
+                r.errors.append("\(last): \(error.localizedDescription)")
+            }
+        }
+        return r
     }
 
     /// 이름 비교용: 대소문자, 앞뒤 공백, 끝의 " (1)" 번호를 무시
@@ -237,6 +276,12 @@ struct ImportSheet: View {
                             if model.running { ProgressView(value: Double(model.copied + model.duplicates + model.failed), total: Double(max(1, model.found))) }
                             Text(model.status).font(.footnote).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
                             Text("찾은 PDF \(model.found)개 · 가져옴 \(model.copied)개 · 같은 파일이라 건너뜀 \(model.duplicates)개 · 실패 \(model.failed)개").font(.subheadline)
+                        }
+                    }
+                    if !model.messages.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("압축 파일").font(.subheadline.bold())
+                            ForEach(Array(model.messages.enumerated()), id: \.offset) { _, m in Text(m).font(.caption).foregroundStyle(.secondary) }
                         }
                     }
                     if !model.pairs.isEmpty { pairsView }
