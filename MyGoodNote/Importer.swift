@@ -37,7 +37,46 @@ final class ImportModel: ObservableObject {
 
     func run(folder: URL, library: Library) {
         let scoped = folder.startAccessingSecurityScopedResource()
-        start(library: library, release: { if scoped { folder.stopAccessingSecurityScopedResource() } }) { ImportModel.scan(folder) }
+        let work = FileManager.default.temporaryDirectory.appendingPathComponent("gn-\(UUID().uuidString)")
+        start(library: library, release: {
+            if scoped { folder.stopAccessingSecurityScopedResource() }
+            try? FileManager.default.removeItem(at: work)
+        }) { [weak self] in
+            var out = ImportModel.scan(folder)
+            // 폴더 안의 GoodNotes 문서(.goodnotes): 원본은 건드리지 않고 임시 폴더에 복사해서 변환
+            let base = folder.resolvingSymlinksInPath().path
+            if let e = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: [.isDirectoryKey], options: []) {
+                for case let u as URL in e where u.pathExtension.lowercased() == "goodnotes" {
+                    e.skipDescendants()
+                    let p = u.resolvingSymlinksInPath().path
+                    let rel = p.hasPrefix(base + "/") ? String(p.dropFirst(base.count + 1)) : u.lastPathComponent
+                    self?.convertCopy(of: u, rel: rel, work: work, into: &out)
+                }
+            }
+            return out
+        }
+    }
+
+    /// .goodnotes(폴더 또는 zip 파일)를 임시 폴더로 복사해 PDF로 바꾸고, 가져올 목록에 넣습니다. 원본은 그대로 둡니다.
+    private func convertCopy(of source: URL, rel: String, work: URL, into out: inout [(url: URL, rel: String)]) {
+        let fm = FileManager.default
+        let dir = work.appendingPathComponent(UUID().uuidString)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let name = source.lastPathComponent
+        var coordError: NSError?
+        var copyError: Error?
+        NSFileCoordinator().coordinate(readingItemAt: source, options: [], error: &coordError) { u in
+            do { try fm.copyItem(at: u, to: dir.appendingPathComponent(name)) } catch { copyError = error }
+        }
+        var r = ZipResult()
+        if let e = coordError ?? copyError { r.errors.append("\(name): \(e.localizedDescription)") }
+        else { ImportModel.convertPackage([name], in: dir, into: &r) }
+        let title = (name as NSString).deletingPathExtension
+        let relPDF = ((rel as NSString).deletingPathExtension) + ".pdf"
+        if r.converted > 0 { out.append((url: dir.appendingPathComponent(title + ".pdf"), rel: relPDF)) }
+        else { DispatchQueue.main.async { self.failed += 1 } }
+        let lines = r.notes + r.errors
+        DispatchQueue.main.async { self.messages.append((["\(rel):"] + lines).joined(separator: "\n  ")) }
     }
 
     /// PDF 파일과 압축 파일(.zip). 압축 파일은 임시 폴더에 풀어, 안의 PDF를 폴더 구조 그대로 가져옵니다.
@@ -53,6 +92,7 @@ final class ImportModel: ObservableObject {
             for f in files {
                 let ext = f.pathExtension.lowercased()
                 if ext == "pdf" { out.append((url: f, rel: f.lastPathComponent)); continue }
+                if ext == "goodnotes" { self?.convertCopy(of: f, rel: f.lastPathComponent, work: work, into: &out); continue }
                 guard ext == "zip" else { continue }
                 let name = f.deletingPathExtension().lastPathComponent
                 let dir = work.appendingPathComponent(UUID().uuidString)
@@ -68,11 +108,12 @@ final class ImportModel: ObservableObject {
                 if let e = coordError { lines.append("읽지 못했습니다: \(e.localizedDescription)") }
                 if let r = result {
                     let others = r.others.sorted { $0.value > $1.value }.map { "\($0.key.isEmpty ? "확장자 없음" : "." + $0.key) \($0.value)개" }.joined(separator: ", ")
-                    lines.append("PDF \(r.extracted)개를 풀었습니다" + (others.isEmpty ? "" : " · 그 밖의 파일: \(others)"))
+                    lines.append("PDF \(r.extracted)개를 가져올 준비를 했습니다" + (r.converted > 0 ? " (GoodNotes 문서 \(r.converted)개 변환 포함)" : "") + (others.isEmpty ? "" : " · 그 밖의 파일: \(others)"))
+                    lines.append(contentsOf: r.notes.prefix(8))
                     lines.append(contentsOf: r.errors.prefix(5))
                     if r.errors.count > 5 { lines.append("…오류 \(r.errors.count)개") }
                     if r.openFailed { DispatchQueue.main.async { self?.failed += 1 } }
-                    else if r.extracted == 0 { lines.append(".goodnotes 형식이거나 PDF가 없는 압축 파일입니다. GoodNotes에서 형식을 PDF로 다시 내보내세요.") }
+                    else if r.extracted == 0 && r.notes.isEmpty { lines.append("가져올 PDF나 GoodNotes 문서가 없는 압축 파일입니다.") }
                 }
                 let header = "\(f.lastPathComponent):"
                 DispatchQueue.main.async { self?.messages.append(([header] + lines).joined(separator: "\n  ")) }
@@ -155,7 +196,7 @@ final class ImportModel: ObservableObject {
         }
     }
 
-    struct ZipResult { var extracted = 0; var others: [String: Int] = [:]; var errors: [String] = []; var openFailed = false }
+    struct ZipResult { var extracted = 0; var converted = 0; var others: [String: Int] = [:]; var errors: [String] = []; var notes: [String] = []; var openFailed = false }
 
     /// zip 안의 PDF만 항목마다 꺼냅니다(다른 항목이 이상해도 PDF는 풀리도록). 폴더 구조는 그대로 두고, 경로의 .. 는 버립니다.
     static func extractPDFs(from zip: URL, to dir: URL) -> ZipResult {
@@ -167,13 +208,24 @@ final class ImportModel: ObservableObject {
             return r
         }
         let fm = FileManager.default
+        var packages: [[String]] = []   // 풀어 놓은 GoodNotes 문서(.goodnotes)의 경로
         for entry in archive where entry.type == .file {
             let parts = entry.path.split(separator: "/").map(String.init).filter { $0 != "" && $0 != "." && $0 != ".." }
             guard let last = parts.last else { continue }
             if parts.contains("__MACOSX") || last.hasPrefix("._") { continue }
+            let dest = parts.reduce(dir) { $0.appendingPathComponent($1) }
+            // GoodNotes 문서: 폴더로 묶여 있으면 그 안의 파일을 모두, 파일 하나(.goodnotes, 그 자체가 zip)면 그대로 꺼냅니다
+            if let k = parts.firstIndex(where: { $0.lowercased().hasSuffix(".goodnotes") }) {
+                do {
+                    try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    _ = try archive.extract(entry, to: dest)
+                    let pkg = Array(parts[0...k])
+                    if !packages.contains(pkg) { packages.append(pkg) }
+                } catch { r.errors.append("\(last): \(error.localizedDescription)") }
+                continue
+            }
             let ext = (last as NSString).pathExtension.lowercased()
             guard ext == "pdf" else { r.others[ext, default: 0] += 1; continue }
-            let dest = parts.reduce(dir) { $0.appendingPathComponent($1) }
             do {
                 try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
                 _ = try archive.extract(entry, to: dest)
@@ -182,7 +234,42 @@ final class ImportModel: ObservableObject {
                 r.errors.append("\(last): \(error.localizedDescription)")
             }
         }
+        for pkg in packages { convertPackage(pkg, in: dir, into: &r) }
         return r
+    }
+
+    /// 풀어 놓은 .goodnotes(폴더이거나 zip 파일)를 PDF 하나로 바꿔 같은 자리에 둡니다
+    static func convertPackage(_ pkg: [String], in dir: URL, into r: inout ZipResult) {
+        let fm = FileManager.default
+        let path = pkg.reduce(dir) { $0.appendingPathComponent($1) }
+        let title = (pkg.last! as NSString).deletingPathExtension
+        var isDir: ObjCBool = false
+        fm.fileExists(atPath: path.path, isDirectory: &isDir)
+        var root = path
+        if !isDir.boolValue {
+            // .goodnotes가 zip 파일 하나: 옆에 풀어서 읽습니다
+            let tmp = path.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+            do {
+                try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+                try fm.unzipItem(at: path, to: tmp)
+                root = tmp
+            } catch {
+                r.errors.append("\(title): \(error.localizedDescription)")
+                try? fm.removeItem(at: path)
+                return
+            }
+        }
+        guard let pkgRoot = GoodNotesConverter.packageRoot(in: root) else {
+            r.notes.append("\(title): GoodNotes 5 형식이라 필기를 읽을 수 없어 가져오지 않았습니다. PDF로 내보내 주세요.")
+            try? fm.removeItem(at: path); if root != path { try? fm.removeItem(at: root) }
+            return
+        }
+        let out = path.deletingLastPathComponent().appendingPathComponent(title + ".pdf")
+        let c = GoodNotesConverter.convert(package: pkgRoot, to: out)
+        r.notes.append(contentsOf: c.notes.map { "\(title): \($0)" })
+        if c.pdf != nil { r.extracted += 1; r.converted += 1 }
+        // 원본 조각들은 지웁니다(그 안의 PDF가 필기 없이 따로 가져와지지 않도록)
+        try? fm.removeItem(at: path); if root != path { try? fm.removeItem(at: root) }
     }
 
     /// 이름 비교용: 대소문자, 앞뒤 공백, 끝의 " (1)" 번호를 무시
@@ -210,6 +297,7 @@ final class ImportModel: ObservableObject {
         for case let u as URL in e {
             var real = u
             let name = u.lastPathComponent
+            if u.pathComponents.contains(where: { $0.lowercased().hasSuffix(".goodnotes") }) { continue } // 아래에서 따로 변환
             if u.pathComponents.contains("__MACOSX") || (name.hasPrefix("._") && !name.hasSuffix(".icloud")) { continue } // macOS가 압축에 넣는 찌꺼기
             if name.hasPrefix("."), name.hasSuffix(".icloud") {
                 real = u.deletingLastPathComponent().appendingPathComponent(String(name.dropFirst().dropLast(".icloud".count)))
@@ -268,7 +356,7 @@ struct ImportSheet: View {
                     Divider()
                     Text("GoodNotes에서 가져오기").font(.headline)
                     DisclosureGroup(isExpanded: $showHelp) { help } label: { Text("GoodNotes에서 PDF로 내보내는 방법").font(.subheadline.bold()) }
-                    Text("내보낸 PDF가 들어 있는 폴더, 또는 PDF를 묶은 압축 파일(zip)을 고르면 하위 폴더 구조까지 그대로 가져옵니다. 내용이 완전히 같은 파일은 한 벌만 남기고, 원본 파일은 지우지 않습니다.")
+                    Text("내보낸 PDF(또는 GoodNotes 4 .goodnotes 문서)가 들어 있는 폴더, 또는 그것을 묶은 압축 파일(zip)을 고르면 하위 폴더 구조까지 그대로 가져옵니다. 내용이 완전히 같은 파일은 한 벌만 남기고, 원본 파일은 지우지 않습니다.")
                         .font(.subheadline).foregroundStyle(.secondary)
 
                     if model.running || model.finished {
@@ -294,7 +382,7 @@ struct ImportSheet: View {
                         Label("PDF · 압축 파일(zip) 골라서 가져오기", systemImage: "doc.zipper").frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered).controlSize(.large).disabled(model.running)
-                    .fileImporter(isPresented: $pickingFiles, allowedContentTypes: [.pdf, .zip], allowsMultipleSelection: true) { result in
+                    .fileImporter(isPresented: $pickingFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
                         if case .success(let urls) = result { model.run(files: urls, library: library) }
                     }
                 }
@@ -321,7 +409,7 @@ struct ImportSheet: View {
             Text("방법 2 · 직접 내보내기").font(.footnote.bold())
             Text("GoodNotes 문서 목록 → 선택 → 여러 문서를 고르고 → 내보내기 → PDF → 파일에 저장으로 iCloud Drive나 '나의 iPad'의 폴더에 둡니다. 여기서 그 폴더(또는 PDF·zip 파일)를 고르세요. GoodNotes가 zip으로 묶어 내보냈다면 그 zip을 그대로 고르면 됩니다.")
             Text("알아 두세요").font(.footnote.bold())
-            Text("• GoodNotes에서 쓴 필기는 내보낼 때 쪽 그림에 합쳐져, 가져온 뒤에는 지우거나 옮길 수 없고 보이기만 합니다. 새로 쓰는 필기는 그대로 쓰고 지울 수 있습니다.\n• zip 안에 .goodnotes 파일만 들어 있으면 가져올 PDF가 없습니다. .goodnotes 파일은 GoodNotes 전용 형식이라 필기를 읽을 수 없어 가져오지 못합니다. 꼭 PDF로 내보내세요.\n• 같은 문서를 다시 내보내면 파일이 조금씩 달라 같은 파일로 인식되지 않습니다. 그런 것은 아래 '이름이 같은 파일' 목록에서 고르세요.")
+            Text("• GoodNotes에서 쓴 필기는 내보낼 때 쪽 그림에 합쳐져, 가져온 뒤에는 지우거나 옮길 수 없고 보이기만 합니다. 새로 쓰는 필기는 그대로 쓰고 지울 수 있습니다.\n• GoodNotes 4로 내보낸 .goodnotes 문서(zip 안이나 폴더 안)는 쪽 구성과 배경 PDF를 PDF 하나로 바꿔 가져옵니다. 그 안에 필기(획) 파일이 있으면 읽지 못한다고 알려 줍니다.\n• GoodNotes 5 이상의 .goodnotes는 필기를 읽을 수 없어 가져오지 않습니다. 그 문서는 PDF로 내보내세요.\n• 같은 문서를 다시 내보내면 파일이 조금씩 달라 같은 파일로 인식되지 않습니다. 그런 것은 아래 '이름이 같은 파일' 목록에서 고르세요.")
         }
         .font(.footnote).foregroundStyle(.secondary)
         .padding(.top, 6)
