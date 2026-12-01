@@ -36,6 +36,33 @@ final class ImportModel: ObservableObject {
     @Published var pairs: [DupePair] = []
     /// 압축 파일 안의 구성과 오류 (왜 안 됐는지 보이도록)
     @Published var messages: [String] = []
+    /// 지금 처리 중인 문서와 단계, 시작한 때 (멈춘 것인지 오래 걸리는 것인지 보이도록)
+    @Published var currentDoc = ""
+    @Published var currentStep = ""
+    @Published var currentSince: Date?
+    private let flagLock = NSLock()
+    private var skipFlag = false
+    private var cancelFlag = false
+    /// 사용자가 "이 문서 건너뛰기" 또는 "중단"을 눌렀는지 (변환·추출 중간중간에 확인)
+    var stopFlag: Bool { flagLock.lock(); defer { flagLock.unlock() }; return skipFlag || cancelFlag }
+    var cancelled: Bool { flagLock.lock(); defer { flagLock.unlock() }; return cancelFlag }
+    func skipCurrent() { flagLock.lock(); skipFlag = true; flagLock.unlock(); addLog("사용자: 이 문서 건너뛰기") }
+    func cancel() { flagLock.lock(); cancelFlag = true; flagLock.unlock(); addLog("사용자: 중단") }
+    private func resetFlags() { flagLock.lock(); skipFlag = false; cancelFlag = false; flagLock.unlock() }
+
+    /// 새 문서를 시작: 건너뛰기 표시는 지우고 시각을 기록
+    private func beginDoc(_ name: String) {
+        flagLock.lock(); skipFlag = false; flagLock.unlock()
+        DispatchQueue.main.async { self.currentDoc = name; self.currentStep = ""; self.currentSince = Date() }
+    }
+
+    private var lastStepLog = Date.distantPast
+    /// 변환 단계 표시 (화면에는 바로, 기록에는 5초에 한 번만)
+    func setStep(_ text: String) {
+        DispatchQueue.main.async { self.currentStep = text }
+        if Date().timeIntervalSince(lastStepLog) > 5 || !text.hasPrefix("쪽 ") { lastStepLog = Date(); addLog("  단계: \(text)") }
+    }
+
     /// 자체 진단: 자세한 기록 (복사해서 보낼 수 있게)
     @Published var log: [String] = []
     private let logStart = Date()
@@ -116,8 +143,9 @@ final class ImportModel: ObservableObject {
             // 2) 하나씩
             var n = 0
             let stats = ZipStats()
-            for f in pdfs { n += 1; self.say("\(n) / \(all)  \(f.rel)"); emit(f.url, f.rel, false) }
+            for f in pdfs { if self.cancelled { break }; n += 1; self.say("\(n) / \(all)  \(f.rel)"); emit(f.url, f.rel, false) }
             for d in docs {
+                if self.cancelled { break }
                 n += 1
                 let relPDF = ((d.rel as NSString).deletingPathExtension) + ".pdf"
                 if ImportModel.alreadyImported(relPDF) { DispatchQueue.main.async { self.skipped += 1 }; continue }
@@ -125,6 +153,7 @@ final class ImportModel: ObservableObject {
                 autoreleasepool { self.convertCopy(of: d.url, rel: d.rel, work: work, emit: emit) }
             }
             for z in zips {
+                if self.cancelled { break }
                 n += 1
                 let parent = ImportModel.safeParts(z.rel).dropLast()
                 // "이름.goodnotes.zip"은 한 문서: 이미 가져왔으면 압축을 열지 않고 건너뜁니다
@@ -204,6 +233,8 @@ final class ImportModel: ObservableObject {
         let dir = work.appendingPathComponent(UUID().uuidString)
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         let name = source.lastPathComponent
+        beginDoc(rel)
+        let t0 = Date()
         var coordError: NSError?
         var copyError: Error?
         NSFileCoordinator().coordinate(readingItemAt: source, options: [], error: &coordError) { u in
@@ -214,7 +245,7 @@ final class ImportModel: ObservableObject {
         else { ImportModel.convertPackage([name], in: dir, into: &r) }
         let title = (name as NSString).deletingPathExtension
         let relPDF = ((rel as NSString).deletingPathExtension) + ".pdf"
-        addLog("문서 \(rel): " + (r.info + r.errors).joined(separator: " / "))
+        addLog("문서 \(rel): " + (r.info + r.errors).joined(separator: " / ") + " (\(Int(Date().timeIntervalSince(t0)))초)")
         if r.converted > 0 { emit(dir.appendingPathComponent(title + ".pdf"), relPDF, true) } else { fail() }
         let lines = r.notes + r.errors
         if !lines.isEmpty { note((["\(rel):"] + lines).joined(separator: "\n  ")) }
@@ -265,6 +296,7 @@ final class ImportModel: ObservableObject {
 
             // 2) 따로 있는 PDF
             for (entry, parts) in pdfs {
+                if cancelled { break }
                 say("\(stats.seen)개 중 처리 · \(parts.joined(separator: "/"))")
                 autoreleasepool {
                     let dest = work.appendingPathComponent(UUID().uuidString).appendingPathComponent(parts.last!)
@@ -278,12 +310,16 @@ final class ImportModel: ObservableObject {
             // 3) GoodNotes 문서: 하나씩
             for key in order {
                 let pkg = ImportModel.safeParts(key)
+                if cancelled { break }
                 say("문서 · \(key)")
+                beginDoc(key)
+                let t0 = Date()
                 autoreleasepool {
                     let dir = work.appendingPathComponent(UUID().uuidString)
                     defer { try? fm.removeItem(at: dir) }
                     var firstError: String?
                     for (entry, parts) in groups[key] ?? [] {
+                        if stopFlag { break }
                         let dest = parts.reduce(dir) { $0.appendingPathComponent($1) }
                         do {
                             try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -292,7 +328,7 @@ final class ImportModel: ObservableObject {
                     }
                     var r = ZipResult()
                     ImportModel.convertPackage(pkg, in: dir, into: &r)
-                    addLog("문서 \(key): " + (r.info + r.errors).joined(separator: " / ") + (firstError.map { " / 추출 오류: \($0)" } ?? ""))
+                    addLog("문서 \(key): " + (r.info + r.errors).joined(separator: " / ") + (firstError.map { " / 추출 오류: \($0)" } ?? "") + " (\(Int(Date().timeIntervalSince(t0)))초)")
                     stats.strokes += r.strokes
                     if r.converted > 0 {
                         stats.converted += 1
@@ -310,6 +346,7 @@ final class ImportModel: ObservableObject {
             }
             // 4) 안에 든 zip: 하나씩 꺼내 같은 방식으로
             for (entry, parts) in nested {
+                if cancelled { break }
                 autoreleasepool {
                     let dir = work.appendingPathComponent(UUID().uuidString)
                     defer { try? fm.removeItem(at: dir) }
@@ -338,6 +375,10 @@ final class ImportModel: ObservableObject {
         addLog("가져오기 시작")
         GoodNotesConverter.resetDumps()
         UIApplication.shared.isIdleTimerDisabled = true // 오래 걸려도 화면이 꺼지지 않게
+        resetFlags()
+        currentDoc = ""; currentStep = ""; currentSince = nil
+        GoodNotesConverter.shouldStop = { [weak self] in self?.stopFlag ?? false }
+        GoodNotesConverter.stepHandler = { [weak self] s in self?.setStep(s) }
         let target = Library.folder.appendingPathComponent(ImportModel.folderName)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
@@ -424,6 +465,9 @@ final class ImportModel: ObservableObject {
                 self.running = false; self.finished = true
                 self.status = "끝났습니다"
                 UIApplication.shared.isIdleTimerDisabled = false
+                self.currentDoc = ""; self.currentStep = ""; self.currentSince = nil
+                GoodNotesConverter.shouldStop = { false }
+                GoodNotesConverter.stepHandler = { _ in }
                 library.reload()
             }
         }
@@ -648,6 +692,22 @@ struct ImportSheet: View {
                                 if model.total > 0 { ProgressView(value: Double(min(model.total, model.copied + model.duplicates + model.failed + model.skipped)), total: Double(model.total)) } else { ProgressView() }
                             }
                             Text(model.status).font(.footnote).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+                            if model.running && !model.currentDoc.isEmpty {
+                                // 멈춘 것인지 오래 걸리는 것인지: 지금 문서와 단계, 몇 초째인지
+                                TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                                    let sec = Int(ctx.date.timeIntervalSince(model.currentSince ?? ctx.date))
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("지금 처리 중: \(model.currentDoc)").font(.caption).lineLimit(2)
+                                        Text((model.currentStep.isEmpty ? "준비 중" : model.currentStep) + " · \(sec)초째" + (sec > 120 ? " (오래 걸리는 문서입니다)" : ""))
+                                            .font(.caption.bold()).foregroundStyle(sec > 120 ? Color.orange : Color.secondary)
+                                    }
+                                }
+                                HStack {
+                                    Button("이 문서 건너뛰기") { model.skipCurrent() }.buttonStyle(.bordered)
+                                    Button("중단", role: .destructive) { model.cancel() }.buttonStyle(.bordered)
+                                }
+                                .font(.caption)
+                            }
                             Text((model.total > 0 ? "전체 \(model.total)개 · " : "") + "가져옴 \(model.copied)개 · 이미 가져와서 건너뜀 \(model.skipped)개 · 같은 파일이라 건너뜀 \(model.duplicates)개 · 실패 \(model.failed)개").font(.subheadline)
                         }
                     }

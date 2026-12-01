@@ -23,6 +23,10 @@ enum GoodNotesConverter {
         var dumps: [String] = []
     }
 
+    /// 사용자가 "이 문서 건너뛰기"를 눌렀는지, 지금 어느 단계인지 알리는 함수 (가져오기 화면이 연결합니다)
+    static var shouldStop: () -> Bool = { false }
+    static var stepHandler: (String) -> Void = { _ in }
+
     /// 진단용 구조 기록을 요소 종류마다 몇 개까지 남길지 (가져오기 한 번에 대해)
     private static var dumpBudget: [String: Int] = [:]
     static func resetDumps() { dumpBudget = [:] }
@@ -62,6 +66,7 @@ enum GoodNotesConverter {
             return r
         }
         let files = archive(dir, "files.record")
+        stepHandler("원본 PDF 여는 중")
 
         // 원본 PDF들
         let names = ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? []).sorted()
@@ -101,7 +106,10 @@ enum GoodNotesConverter {
         var lastBox = CGRect(x: 0, y: 0, width: 595, height: 842)
         var unsupported: [String: Int] = [:]
         var inkFailed = 0
-        for (pid, tid) in order {
+        for (idx, entry) in order.enumerated() {
+            let pid = entry.id, tid = entry.template
+            if shouldStop() { r.notes.append("사용자가 이 문서를 건너뛰었습니다 (\(idx)/\(order.count)쪽까지 진행)"); return r }
+            if idx % 20 == 0 { stepHandler("쪽 \(idx + 1) / \(order.count)") }
             let page: PDFPage
             if let e = tpl[tid], let pn = e.page, pn >= 1, let src = source(e.file), let sp = src.page(at: pn - 1), let copy = sp.copy() as? PDFPage {
                 lastBox = sp.bounds(for: .mediaBox)
@@ -121,6 +129,7 @@ enum GoodNotesConverter {
                 } else { inkFailed += 1 }
             }
         }
+        stepHandler("PDF 저장 중 (\(doc.pageCount)쪽, 필기 \(r.strokes)획)")
         guard doc.write(to: out) else { r.notes.append("PDF를 저장하지 못했습니다."); return r }
         r.pdf = out
         r.pages = doc.pageCount
