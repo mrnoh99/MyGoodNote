@@ -2,6 +2,7 @@ import PDFKit
 import PencilKit
 import UniformTypeIdentifiers
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
 
 // The writing screen of MyGoodNote: PDFKit shows the pages, a PencilKit canvas lies over each page, and saving writes
 // the ink back into the PDF as Ink annotations (so other PDF apps show it). It is AllEditor's native PDF screen
@@ -152,6 +153,13 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         pdfView.document = doc
         pdfView.autoScales = true
         pdfView.maxScaleFactor = 8
+        // the page is not to move when the Pencil touches it (it moved as if to line itself up with the screen when it did not fit): the page's
+        // position is held from the Pencil's touch down until a moment after it lifts
+        let hold = PencilTouchHold(target: nil, action: nil)
+        hold.began = { [weak self] in self?.holdPage() }
+        hold.ended = { [weak self] in self?.releasePage() }
+        hold.delegate = self
+        pdfView.addGestureRecognizer(hold)
         thumbs.pdfView = pdfView
         thumbs.layoutMode = .vertical
         thumbs.thumbnailSize = CGSize(width: 90, height: 120)
@@ -1240,6 +1248,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         c.overrideUserInterfaceStyle = .light // 쪽은 늘 흰색: 어두운 모드면 PencilKit이 글씨 색을 밝게 바꿔 흰 쪽에서 안 보임
         c.backgroundColor = .clear
         c.isOpaque = false
+        c.contentInsetAdjustmentBehavior = .never
         c.drawingPolicy = pencilOnly ? .pencilOnly : .anyInput // a finger scrolls the pages and pinches them
         c.isScrollEnabled = false
         c.isUserInteractionEnabled = writing && inking
@@ -1379,6 +1388,29 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         let pencil = NSNumber(value: UITouch.TouchType.pencil.rawValue), finger = NSNumber(value: UITouch.TouchType.direct.rawValue)
         er.allowedTouchTypes = pencilOnly ? [pencil] : [finger, pencil]
         if !er.isEnabled { pdfScroll?.isScrollEnabled = true }
+    }
+
+    private var heldOffset: CGPoint?
+    private var holdObserver: NSKeyValueObservation?
+    private var holdToken = 0
+
+    private func holdPage() {
+        holdToken += 1
+        guard let sv = pdfScroll else { return }
+        heldOffset = sv.contentOffset
+        holdObserver = sv.observe(\.contentOffset, options: [.new]) { [weak self] sv, _ in
+            guard let self, let o = self.heldOffset, sv.contentOffset != o else { return }
+            sv.contentOffset = o
+        }
+    }
+
+    private func releasePage() {
+        let token = holdToken
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard let self, self.holdToken == token else { return }
+            self.holdObserver = nil
+            self.heldOffset = nil
+        }
     }
 
     /// the page's scroll view (the page must not move under the eraser)
@@ -1764,4 +1796,22 @@ final class ImportedInkView: UIView {
             ctx.strokePath()
         }
     }
+}
+
+
+/// sees the Pencil touch the page (it never takes the touch): tells when it goes down and when it lifts
+final class PencilTouchHold: UIGestureRecognizer {
+    var began: () -> Void = {}
+    var ended: () -> Void = {}
+
+    override init(target: Any?, action: Selector?) {
+        super.init(target: target, action: action)
+        cancelsTouchesInView = false
+        delaysTouchesBegan = false
+        delaysTouchesEnded = false
+        allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
+    }
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) { began() }
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) { ended() }
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) { ended() }
 }
