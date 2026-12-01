@@ -48,6 +48,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
     // 확대 쓰기 창 and the laser pointer
     private var zoomView: ZoomWritingView?
     private lazy var pdfBottom: NSLayoutConstraint = pdfView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+    private lazy var pdfTop: NSLayoutConstraint = pdfView.topAnchor.constraint(equalTo: top.bottomAnchor)
     private var zoomPage: PDFPage?
     private let zoomFrame = UIView()
     private let laser = LaserView()
@@ -112,6 +113,9 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
     }
     private var textMover: [ObjectIdentifier: UILongPressGestureRecognizer] = [:]
     private var zoomHeight: NSLayoutConstraint!
+    private var zoomOnTop = false
+    private var zoomEdge: NSLayoutConstraint?
+    private var pdfTopC: NSLayoutConstraint?
     private var zoomHeightStart: CGFloat = 330
     private var movingText: (item: ImportedInkView.TextItem, start: CGPoint, moved: Bool)?
     private var dirty = false
@@ -151,7 +155,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
             thumbs.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             thumbs.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             thumbsWidth!,
-            pdfView.topAnchor.constraint(equalTo: top.bottomAnchor),
+            pdfTop,
             pdfView.leadingAnchor.constraint(equalTo: thumbs.trailingAnchor),
             pdfView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             pdfBottom,
@@ -311,7 +315,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         writeButton = write
         ribbonRedundant.append(write)
         let more = icon("ellipsis", "더 보기", #selector(noop))
-        more.menu = UIMenu(children: [UIDeferredMenuElement.uncached { [weak self] done in done(self?.moreMenu() ?? []) }])
+        more.menu = UIMenu(title: "더 보기", children: [UIDeferredMenuElement.uncached { [weak self] done in done(self?.moreMenu() ?? []) }])
         more.showsMenuAsPrimaryAction = true
         status.textColor = UIColor(white: 0.85, alpha: 1)
         status.font = .systemFont(ofSize: 13)
@@ -742,31 +746,58 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         }
         z.onClose = { [weak self] in self?.closeZoom() }
         view.addSubview(z)
-        pdfBottom.isActive = false
-        pdfBottom = pdfView.bottomAnchor.constraint(equalTo: z.topAnchor)
         NSLayoutConstraint.activate([
-            z.leadingAnchor.constraint(equalTo: view.leadingAnchor), z.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            z.bottomAnchor.constraint(equalTo: view.bottomAnchor), zoomHeight, pdfBottom,
+            z.leadingAnchor.constraint(equalTo: view.leadingAnchor), z.trailingAnchor.constraint(equalTo: view.trailingAnchor), zoomHeight,
         ])
+        zoomView = z
+        dockZoom(onTop: zoomOnTop)
         z.onResize = { [weak self] dy, state in
             guard let self else { return }
             if state == .began { self.zoomHeightStart = self.zoomHeight.constant }
             let maxH = max(240, self.view.bounds.height * 0.65)
-            self.zoomHeight.constant = min(maxH, max(200, self.zoomHeightStart - dy))
+            // on the bottom the strip grows when the grip goes up, on the top when it goes down
+            self.zoomHeight.constant = min(maxH, max(200, self.zoomHeightStart + (self.zoomOnTop ? dy : -dy)))
             self.view.layoutIfNeeded()
         }
-        zoomView = z
+        z.onMove = { [weak self] in self?.dockZoom(onTop: !(self?.zoomOnTop ?? false)) }
         view.layoutIfNeeded()
         z.start(on: page)
         applyTool()
+    }
+
+    /// the zoom strip under the page (the page's bottom edge on its top) or over it (under the bar of tools, the page's top edge on its bottom)
+    private func dockZoom(onTop: Bool) {
+        guard let z = zoomView else { return }
+        zoomOnTop = onTop
+        zoomEdge?.isActive = false
+        pdfBottom.isActive = false
+        pdfTop.isActive = false
+        if onTop {
+            zoomEdge = z.topAnchor.constraint(equalTo: top.bottomAnchor)
+            pdfTop = pdfView.topAnchor.constraint(equalTo: z.bottomAnchor)
+            pdfBottom = pdfView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+        } else {
+            zoomEdge = z.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+            pdfTop = pdfView.topAnchor.constraint(equalTo: top.bottomAnchor)
+            pdfBottom = pdfView.bottomAnchor.constraint(equalTo: z.topAnchor)
+        }
+        zoomEdge?.isActive = true
+        pdfTop.isActive = true
+        pdfBottom.isActive = true
+        z.setDockedOnTop(onTop)
+        view.layoutIfNeeded()
     }
 
     private func closeZoom() {
         zoomFrame.removeFromSuperview()
         zoomView?.removeFromSuperview()
         zoomView = nil; zoomPage = nil
+        zoomEdge?.isActive = false
         pdfBottom.isActive = false
+        pdfTop.isActive = false
+        pdfTop = pdfView.topAnchor.constraint(equalTo: top.bottomAnchor)
         pdfBottom = pdfView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+        pdfTop.isActive = true
         pdfBottom.isActive = true
         applyTool()
     }
@@ -880,6 +911,8 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
 
     // MARK: 더 보기 (GoodNotes' menu: the page, then the settings, then the document)
 
+    /// the ⋯ menu as GoodNotes has it: the page's items (copy, rotate, add to outline, go to, erase, trash), then the settings (scroll direction,
+    /// no stylus and palm, document edit); what GoodNotes does not have here comes last, in a menu of its own
     private func moreMenu() -> [UIMenuElement] {
         guard let page = pdfView.currentPage else { return [] }
         let i = doc.index(for: page)
@@ -890,31 +923,31 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
                 UIAction(title: "왼쪽으로 90°", image: UIImage(systemName: "rotate.left")) { [weak self] _ in self?.rotate(page, -90) },
                 UIAction(title: "180°", image: UIImage(systemName: "arrow.triangle.2.circlepath")) { [weak self] _ in self?.rotate(page, 180) },
             ]),
-            UIAction(title: "페이지로 이동 (1 – \(doc.pageCount))", image: UIImage(systemName: "arrow.right.doc.on.clipboard")) { [weak self] _ in self?.askGoTo() },
-            UIAction(title: "앞으로 옮기기", image: UIImage(systemName: "arrow.up.doc"), attributes: i == 0 ? .disabled : []) { [weak self] _ in self?.movePage(page, -1) },
-            UIAction(title: "뒤로 옮기기", image: UIImage(systemName: "arrow.down.doc"), attributes: i + 1 >= doc.pageCount ? .disabled : []) { [weak self] _ in self?.movePage(page, 1) },
-            UIAction(title: "다른 PDF 가져오기 (이 페이지 뒤)", image: UIImage(systemName: "doc.badge.arrow.up")) { [weak self] _ in self?.importPdf() },
             UIAction(title: "개요에 페이지 추가", image: UIImage(systemName: "list.bullet.indent")) { [weak self] _ in self?.addBookmark() },
+            UIAction(title: "페이지로 이동", subtitle: "(1 – \(doc.pageCount))", image: UIImage(systemName: "arrow.right.doc.on.clipboard")) { [weak self] _ in self?.askGoTo() },
             UIAction(title: "페이지 지우기", image: UIImage(systemName: "xmark.circle.fill"), attributes: .destructive) { [weak self] _ in self?.deletePage(page) },
             UIAction(title: "페이지를 휴지통으로 이동하기", image: UIImage(systemName: "trash"), attributes: .destructive) { [weak self] _ in self?.deletePage(page) },
         ])
-        let tools = UIMenu(title: "도구", options: .displayInline, children: [
-            UIAction(title: "목차", image: UIImage(systemName: "list.bullet.indent")) { [weak self] _ in self?.showOutline() },
-            UIAction(title: "양식 칸 채우기", image: UIImage(systemName: "list.bullet.rectangle")) { [weak self] _ in self?.showForms() },
-            UIAction(title: "서명", image: UIImage(systemName: "signature")) { [weak self] _ in self?.signTapped() },
-            UIAction(title: "문서 편집", image: UIImage(systemName: "slider.horizontal.3")) { [weak self] _ in self?.showOrganizer() },
-        ])
         let settings = UIMenu(title: "설정", options: .displayInline, children: [
-            UIMenu(title: "스크롤 방향", subtitle: pdfView.displayDirection == .vertical ? "세로" : "가로", image: UIImage(systemName: "arrow.up.and.down.and.arrow.left.and.right"), children: [
-                UIAction(title: "세로", state: pdfView.displayDirection == .vertical ? .on : .off) { [weak self] _ in self?.setDirection(.vertical) },
-                UIAction(title: "가로", state: pdfView.displayDirection == .horizontal ? .on : .off) { [weak self] _ in self?.setDirection(.horizontal) },
+            UIMenu(title: "스크롤 방향", subtitle: pdfView.displayDirection == .vertical ? "수직" : "수평", image: UIImage(systemName: "arrow.up.and.down.and.arrow.left.and.right"), children: [
+                UIAction(title: "수직", state: pdfView.displayDirection == .vertical ? .on : .off) { [weak self] _ in self?.setDirection(.vertical) },
+                UIAction(title: "수평", state: pdfView.displayDirection == .horizontal ? .on : .off) { [weak self] _ in self?.setDirection(.horizontal) },
             ]),
             UIAction(title: "스타일러스 및 손바닥 인식 방지", image: UIImage(systemName: "applepencil"), state: pencilOnly ? .on : .off) { [weak self] _ in
                 guard let self else { return }
                 self.pencilOnly.toggle(); self.applyTool()
             },
+            UIAction(title: "문서 편집", image: UIImage(systemName: "slider.horizontal.3")) { [weak self] _ in self?.showOrganizer() },
         ])
-        return [pageItems, tools, settings]
+        let more = UIMenu(title: "그 밖의 도구", image: UIImage(systemName: "ellipsis.circle"), children: [
+            UIAction(title: "목차", image: UIImage(systemName: "list.bullet.indent")) { [weak self] _ in self?.showOutline() },
+            UIAction(title: "양식 칸 채우기", image: UIImage(systemName: "list.bullet.rectangle")) { [weak self] _ in self?.showForms() },
+            UIAction(title: "서명", image: UIImage(systemName: "signature")) { [weak self] _ in self?.signTapped() },
+            UIAction(title: "페이지를 앞으로 옮기기", image: UIImage(systemName: "arrow.up.doc"), attributes: i == 0 ? .disabled : []) { [weak self] _ in self?.movePage(page, -1) },
+            UIAction(title: "페이지를 뒤로 옮기기", image: UIImage(systemName: "arrow.down.doc"), attributes: i + 1 >= doc.pageCount ? .disabled : []) { [weak self] _ in self?.movePage(page, 1) },
+            UIAction(title: "다른 PDF 가져오기 (이 페이지 뒤)", image: UIImage(systemName: "doc.badge.arrow.up")) { [weak self] _ in self?.importPdf() },
+        ])
+        return [pageItems, settings, more]
     }
 
     private func setDirection(_ d: PDFDisplayDirection) {

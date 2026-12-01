@@ -18,6 +18,12 @@ final class ZoomWritingView: UIView, PKCanvasViewDelegate {
     var onClose: () -> Void = {}
     /// the grip on the bar dragged: the strip's height changes (vertical move of the finger, and the state of the drag)
     var onResize: (CGFloat, UIGestureRecognizer.State) -> Void = { _, _ in }
+    /// the button on the bar: the strip goes to the other edge of the screen (top or bottom)
+    var onMove: () -> Void = {}
+    private var moveButton: UIButton?
+    func setDockedOnTop(_ top: Bool) {
+        moveButton?.configuration?.image = UIImage(systemName: top ? "arrow.down.to.line" : "arrow.up.to.line", withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .regular))
+    }
 
     private let background = UIImageView()
     let canvas = PKCanvasView()
@@ -56,8 +62,10 @@ final class ZoomWritingView: UIView, PKCanvasViewDelegate {
             b.widthAnchor.constraint(equalToConstant: 48).isActive = true
             return b
         }
+        let mover = button("arrow.up.to.line") { [weak self] in self?.onMove() }
+        moveButton = mover
         let left = UIStackView(arrangedSubviews: [button("increase.indent") { [weak self] in self?.shift(dx: 30) },
-                                                  button("decrease.indent") { [weak self] in self?.shift(dx: -30) }])
+                                                  button("decrease.indent") { [weak self] in self?.shift(dx: -30) }, mover])
         var closeConfig = UIButton.Configuration.plain()
         closeConfig.image = UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .semibold))
         closeConfig.baseForegroundColor = .systemRed
