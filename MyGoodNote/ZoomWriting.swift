@@ -30,6 +30,7 @@ final class ZoomWritingView: UIView, PKCanvasViewDelegate {
         background.translatesAutoresizingMaskIntoConstraints = false
         background.contentMode = .scaleToFill
         canvas.translatesAutoresizingMaskIntoConstraints = false
+        canvas.overrideUserInterfaceStyle = .light // 흰 쪽 위의 글씨: 어두운 모드의 밝은 글씨 색으로 바뀌지 않게
         canvas.backgroundColor = .clear
         canvas.isOpaque = false
         canvas.isScrollEnabled = false

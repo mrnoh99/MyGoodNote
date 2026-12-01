@@ -1210,6 +1210,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         let id = ObjectIdentifier(page)
         if let c = canvases[id] { return c }
         let c = PKCanvasView()
+        c.overrideUserInterfaceStyle = .light // 쪽은 늘 흰색: 어두운 모드면 PencilKit이 글씨 색을 밝게 바꿔 흰 쪽에서 안 보임
         c.backgroundColor = .clear
         c.isOpaque = false
         c.drawingPolicy = pencilOnly ? .pencilOnly : .anyInput // a finger scrolls the pages and pinches them
