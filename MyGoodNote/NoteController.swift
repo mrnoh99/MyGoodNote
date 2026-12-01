@@ -1287,7 +1287,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         var inkCount = 0, readCount = 0
         for a in page.annotations where (a.type ?? "").lowercased().contains("ink") {
             inkCount += 1
-            let width = max(0.5, a.border?.lineWidth ?? 1)
+            let width = max(1.0, a.border?.lineWidth ?? 1) // 가는 선은 PencilKit에서 흐려 보여 최소 1
             var color = a.color
             if let raw = a.value(forAnnotationKey: .color) as? [NSNumber], raw.count >= 3 {
                 color = UIColor(red: CGFloat(truncating: raw[0]), green: CGFloat(truncating: raw[1]), blue: CGFloat(truncating: raw[2]), alpha: 1)

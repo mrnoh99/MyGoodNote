@@ -630,7 +630,7 @@ enum GoodNotesConverter {
             a.add(path)
             a.color = st.color
             let border = PDFBorder()
-            border.lineWidth = max(0.5, st.pdfUnits ? st.width : st.width * s)
+            border.lineWidth = max(1.0, (st.pdfUnits ? st.width : st.width * s) * 1.2) // 너무 가늘면 화면에서 흐려 보임
             a.border = border
             page.addAnnotation(a)
             n += 1
