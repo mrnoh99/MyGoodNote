@@ -1326,9 +1326,15 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
             guard !lists.isEmpty else { continue } // not understood: it stays on the page, PDFKit draws it as it is
             for pts in lists {
                 // PDF space (y up) → the canvas (the page's box, y down)
-                let points = pts.enumerated().map { (n, q) in
-                    PKStrokePoint(location: CGPoint(x: q.x - b.minX, y: b.maxY - q.y), timeOffset: TimeInterval(n) * 0.01,
-                                  size: CGSize(width: width, height: width), opacity: 1, force: 1, azimuth: 0, altitude: .pi / 2)
+                // PencilKit lightens a pen line the faster it was drawn: the time of each point follows the distance from the one before
+                // (a steady, slow 60 points per second), not a fixed step, or the long straight stretches between far apart points come out faint
+                var t: TimeInterval = 0
+                var prev = pts[0]
+                let points = pts.enumerated().map { (n, q) -> PKStrokePoint in
+                    if n > 0 { t += max(0.002, Double(hypot(q.x - prev.x, q.y - prev.y)) / 60) }
+                    prev = q
+                    return PKStrokePoint(location: CGPoint(x: q.x - b.minX, y: b.maxY - q.y), timeOffset: t,
+                                         size: CGSize(width: width, height: width), opacity: 1, force: 1, azimuth: 0, altitude: .pi / 2)
                 }
                 let ink = PKInk(.pen, color: color.withAlphaComponent(marker ? 0.4 : 1))
                 strokes.append(PKStroke(ink: ink, path: PKStrokePath(controlPoints: points, creationDate: Date())))
