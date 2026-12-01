@@ -46,19 +46,31 @@ extension GoodNotesConverter {
         guard !pages.isEmpty else { r.notes.append("쪽 정보가 비어 있습니다."); return r }
         pages.sort { $0.order < $1.order }
 
+        // 첨부 번호 → 파일 (index.attachments.pb: 번호와 파일 이름이 다른 문서가 있음. 없으면 번호가 곧 파일 이름)
+        var attachmentPath: [String: String] = [:]
+        if let ad = try? Data(contentsOf: dir.appendingPathComponent("index.attachments.pb")) {
+            for m in PB.stream([UInt8](ad)) {
+                if let f = PB.fields(m), let id = PB.string(f, 1), let path = PB.string(f, 2) { attachmentPath[id.uppercased()] = path }
+            }
+        }
+        func attachmentURL(_ id: String) -> URL {
+            if let p = attachmentPath[id.uppercased()] { return dir.appendingPathComponent(p) }
+            return dir.appendingPathComponent("attachments").appendingPathComponent(id)
+        }
+
         // 배경 PDF들
         var docs: [String: PDFDocument] = [:]
         var urls: [String: URL] = [:]
         func loadDoc(_ id: String) -> PDFDocument? {
             if let d = docs[id] { return d }
-            let u = dir.appendingPathComponent("attachments").appendingPathComponent(id)
+            let u = attachmentURL(id)
             guard fm.fileExists(atPath: u.path), let d = PDFDocument(url: u) else { return nil }
             docs[id] = d; urls[id] = u
             return d
         }
 
         // 쪽마다: 배경(어느 PDF의 몇 번째 쪽인지)과 필기
-        struct Plan { var src: PDFDocument?; var index: Int; var width: CGFloat; var height: CGFloat; var ink: [Stroke] }
+        struct Plan { var src: PDFDocument?; var index: Int; var width: CGFloat; var height: CGFloat; var ink: [Stroke]; var images: [PageImage] }
         var plans: [Plan] = []
         var unsupported: [String: Int] = [:]
         var inkFailed = 0
@@ -80,13 +92,14 @@ extension GoodNotesConverter {
             let w = t.width > 0 ? t.width : (srcW.map { $0.width * canvasScale } ?? 833)
             let h = t.height > 0 ? t.height : (srcW.map { $0.height * canvasScale } ?? 1078)
             var ink: [Stroke] = []
+            var images: [PageImage] = []
             if let noteID = incrementUUID(p.id) {
                 let nf = dir.appendingPathComponent("notes").appendingPathComponent(noteID)
                 if let size = (try? fm.attributesOfItem(atPath: nf.path)[.size] as? Int), size > 0 {
-                    if let got = readG5Ink(nf, unsupported: &unsupported, dumps: &r.dumps) { ink = got } else { inkFailed += 1 }
+                    if let got = readG5Ink(nf, attachment: attachmentURL, unsupported: &unsupported, dumps: &r.dumps) { ink = got.strokes; images = got.images } else { inkFailed += 1 }
                 }
             }
-            plans.append(Plan(src: src, index: idx, width: w, height: h, ink: ink))
+            plans.append(Plan(src: src, index: idx, width: w, height: h, ink: ink, images: images))
         }
 
         // 쪽 구성이 원본 PDF 하나와 같은지(쪽 순서와 개수가 그대로): 그러면 복사하지 않고 원본을 그대로 씁니다
@@ -97,7 +110,7 @@ extension GoodNotesConverter {
         func finish(pages count: Int, how: String) -> Result {
             r.pdf = out
             r.pages = count
-            r.notes.append("\(count)쪽 PDF로 변환 (GoodNotes 5 이상)" + how + ", 필기 \(r.strokes)획")
+            r.notes.append("\(count)쪽 PDF로 변환 (GoodNotes 5 이상)" + how + ", 필기 \(r.strokes)획" + (r.images > 0 ? ", 이미지 \(r.images)개" : ""))
             if inkFailed > 0 { r.notes.append("필기를 읽지 못한 쪽 \(inkFailed)개") }
             if !unsupported.isEmpty {
                 r.notes.append("옮기지 못한 필기 요소: " + unsupported.sorted { $0.value > $1.value }.map { "\($0.key) \($0.value)개" }.joined(separator: ", "))
@@ -107,7 +120,7 @@ extension GoodNotesConverter {
 
         let doc: PDFDocument
         if let src = same {
-            let strokeCount = plans.reduce(0) { $0 + $1.ink.count }
+            let strokeCount = plans.reduce(0) { $0 + $1.ink.count + $1.images.count }
             if strokeCount == 0, let u = (docs.first { $0.value === src }).flatMap({ urls[$0.key] }) {
                 stepHandler("원본 PDF 복사 중 (\(src.pageCount)쪽)")
                 try? fm.removeItem(at: out)
@@ -118,7 +131,13 @@ extension GoodNotesConverter {
                 return finish(pages: src.pageCount, how: " (원본 그대로)")
             }
             for (i, pl) in plans.enumerated() {
-                if let p = src.page(at: i) { r.strokes += addInk(pl.ink, to: p, canvasWidth: pl.width) }
+                guard var p = src.page(at: i) else { continue }
+                if !pl.images.isEmpty {
+                    let (np, placed) = withImages(p, pl.images, canvasWidth: pl.width)
+                    unsupported["이미지 읽기 실패", default: 0] += pl.images.count - placed
+                    if let np { src.removePage(at: i); src.insert(np, at: i); p = np; r.images += placed }
+                }
+                r.strokes += addInk(pl.ink, to: p, canvasWidth: pl.width)
             }
             doc = src
         } else {
@@ -135,8 +154,14 @@ extension GoodNotesConverter {
                     page = blank
                     r.blanks += 1
                 }
-                doc.insert(page, at: doc.pageCount)
-                r.strokes += addInk(pl.ink, to: page, canvasWidth: pl.width)
+                var target = page
+                if !pl.images.isEmpty {
+                    let (np, placed) = withImages(page, pl.images, canvasWidth: pl.width)
+                    unsupported["이미지 읽기 실패", default: 0] += pl.images.count - placed
+                    if let np { target = np; r.images += placed }
+                }
+                doc.insert(target, at: doc.pageCount)
+                r.strokes += addInk(pl.ink, to: target, canvasWidth: pl.width)
             }
         }
         stepHandler("PDF 저장 중 (\(doc.pageCount)쪽, 필기 \(r.strokes)획)")
@@ -163,9 +188,11 @@ extension GoodNotesConverter {
     }
 
     /// 한 쪽의 필기 파일에서 획을 읽음 (지워진 획 = 점이 없는 획은 건너뜀). 읽지 못하는 요소는 세고 구조를 기록
-    static func readG5Ink(_ url: URL, unsupported: inout [String: Int], dumps: inout [String]) -> [Stroke]? {
+    static func readG5Ink(_ url: URL, attachment: (String) -> URL, unsupported: inout [String: Int], dumps: inout [String]) -> (strokes: [Stroke], images: [PageImage])? {
         guard let data = try? Data(contentsOf: url) else { return nil }
         var out: [Stroke] = []
+        var images: [String: PageImage] = [:]   // 요소 번호 → 그림 (같은 요소가 다시 나오면 뒤의 것)
+        var imageOrder: [String] = []
         func fail(_ name: String, _ detail: String) {
             unsupported[name, default: 0] += 1
             if dumpBudget[name, default: 0] < 3 {
@@ -198,13 +225,22 @@ extension GoodNotesConverter {
                 var points = shape.points
                 if points.count == 1 { points.append(CGPoint(x: points[0].x + 0.1, y: points[0].y)) }
                 out.append(Stroke(points: points, width: max(0.5, shape.width), color: color))
-            } else if nums.isSubset(of: [1, 2, 3, 4, 8, 9]) && !(nums == [1] ) {
+            } else if nums.isSubset(of: [1, 2, 3, 4, 8, 9, 14, 16]) && nums != [1] {
                 continue // 획 앞에 붙는 머리(식별 번호·버전)
+            } else if nums == [1], let body = fs.first(where: { $0.number == 1 && $0.wire == 2 }), let el = PB.fields(body.bytes) {
+                // 요소 하나의 내용. 첨부 번호(필드 4)와 모서리 두 점(필드 2·3)이 있으면 그림, 그 밖(짧은 갱신 기록 등)은 건너뜀
+                guard let att = PB.string(el, 4), let id = PB.string(el, 1),
+                      let p0 = PB.sub(el, 2).flatMap({ PB.sub($0, 1) }), let p1 = PB.sub(el, 3).flatMap({ PB.sub($0, 1) }),
+                      let x0 = PB.float(p0, 1), let y0 = PB.float(p0, 2), let x1 = PB.float(p1, 1), let y1 = PB.float(p1, 2) else { continue }
+                let rect = CGRect(x: CGFloat(min(x0, x1)), y: CGFloat(min(y0, y1)), width: CGFloat(abs(x1 - x0)), height: CGFloat(abs(y1 - y0)))
+                guard rect.width > 0, rect.height > 0 else { continue }
+                if images[id] == nil { imageOrder.append(id) }
+                images[id] = PageImage(url: attachment(att), rect: rect)
             } else {
                 fail("G5 요소 필드 \(nums.sorted().map(String.init).joined(separator: ","))", PB.describe(fs))
             }
         }
-        return out
+        return (out, imageOrder.compactMap { images[$0] })
     }
 
     /// 획 데이터에서 (점들, 굵기). 서식이 세 가지:

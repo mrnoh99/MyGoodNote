@@ -19,6 +19,7 @@ enum GoodNotesConverter {
         var blanks = 0
         var strokes = 0
         var texts = 0
+        var images = 0
         var notes: [String] = []
         /// 읽지 못한 필기 요소의 구조(진단용): 요소 종류마다 처음 몇 개만
         var dumps: [String] = []
@@ -36,7 +37,7 @@ enum GoodNotesConverter {
     private static func isKnown(_ name: String) -> Bool {
         let n = name.lowercased()
         return ["metadata.record", "preview.png", "templates.record", "files.record", "pages.record"].contains(n)
-            || n.hasSuffix(".gn_pdf") || n.hasSuffix(".pdf") || n.hasSuffix(".annotation") || n.hasSuffix(".index")
+            || n.hasSuffix(".gn_pdf") || n.hasSuffix(".gn_png") || n.hasSuffix(".pdf") || n.hasSuffix(".annotation") || n.hasSuffix(".index")
     }
 
     /// GoodNotes 4가 필기 좌표로 쓰는 쪽 너비
@@ -125,7 +126,7 @@ enum GoodNotesConverter {
         func finish(pages: Int, how: String) -> Result {
             r.pdf = out
             r.pages = pages
-            r.notes.append("\(pages)쪽 PDF로 변환" + how + ", 필기 \(r.strokes)획" + (r.texts > 0 ? ", 글상자 \(r.texts)개" : ""))
+            r.notes.append("\(pages)쪽 PDF로 변환" + how + ", 필기 \(r.strokes)획" + (r.texts > 0 ? ", 글상자 \(r.texts)개" : "") + (r.images > 0 ? ", 이미지 \(r.images)개" : ""))
             if inkFailed > 0 { r.notes.append("필기를 읽지 못한 쪽 \(inkFailed)개") }
             if !unsupported.isEmpty {
                 r.notes.append("옮기지 못한 필기 요소: " + unsupported.sorted { $0.value > $1.value }.map { "\($0.key) \($0.value)개" }.joined(separator: ", "))
@@ -154,9 +155,9 @@ enum GoodNotesConverter {
                 if shouldStop() { r.notes.append("사용자가 이 문서를 건너뛰었습니다 (\(idx)/\(order.count)쪽까지 진행)"); return r }
                 let inkFile = dir.appendingPathComponent("\(entry.id).annotation")
                 guard fm.fileExists(atPath: inkFile.path) else { continue }
-                if let ink = readInk(inkFile, unsupported: &unsupported, dumps: &r.dumps) { perPage.append((idx, ink)) } else { inkFailed += 1 }
+                if let ink = readInk(inkFile, dir: dir, unsupported: &unsupported, dumps: &r.dumps) { perPage.append((idx, ink)) } else { inkFailed += 1 }
             }
-            if perPage.reduce(0, { $0 + $1.ink.strokes.count + $1.ink.texts.count }) == 0, let url = urlOfDoc[ObjectIdentifier(src)] {
+            if perPage.reduce(0, { $0 + $1.ink.strokes.count + $1.ink.texts.count + $1.ink.images.count }) == 0, let url = urlOfDoc[ObjectIdentifier(src)] {
                 // 필기가 없음: 원본 파일을 그대로 복사 (즉시 끝남, 내용도 그대로)
                 stepHandler("원본 PDF 복사 중 (\(src.pageCount)쪽)")
                 try? fm.removeItem(at: out)
@@ -168,7 +169,13 @@ enum GoodNotesConverter {
             }
             // 필기가 있음: 원본 쪽에 바로 필기를 얹어 저장 (쪽을 복사하지 않음)
             for (idx, ink) in perPage {
-                if let p = src.page(at: idx) { r.strokes += addInk(ink.strokes, to: p); r.texts += addTexts(ink.texts, to: p) }
+                guard var p = src.page(at: idx) else { continue }
+                if !ink.images.isEmpty {
+                    let (np, placed) = withImages(p, ink.images)
+                    unsupported["이미지 읽기 실패", default: 0] += ink.images.count - placed
+                    if let np { src.removePage(at: idx); src.insert(np, at: idx); p = np; r.images += placed }
+                }
+                r.strokes += addInk(ink.strokes, to: p); r.texts += addTexts(ink.texts, to: p)
             }
             doc = src
         } else {
@@ -188,13 +195,22 @@ enum GoodNotesConverter {
                     page = blank
                     r.blanks += 1
                 }
-                doc.insert(page, at: doc.pageCount)
+                var target = page
                 let inkFile = dir.appendingPathComponent("\(pid).annotation")
+                var ink: Ink?
                 if fm.fileExists(atPath: inkFile.path) {
-                    if let ink = readInk(inkFile, unsupported: &unsupported, dumps: &r.dumps) {
-                        r.strokes += addInk(ink.strokes, to: page)
-                        r.texts += addTexts(ink.texts, to: page)
-                    } else { inkFailed += 1 }
+                    ink = readInk(inkFile, dir: dir, unsupported: &unsupported, dumps: &r.dumps)
+                    if ink == nil { inkFailed += 1 }
+                }
+                if let im = ink?.images, !im.isEmpty {
+                    let (np, placed) = withImages(page, im)
+                    unsupported["이미지 읽기 실패", default: 0] += im.count - placed
+                    if let np { target = np; r.images += placed }
+                }
+                doc.insert(target, at: doc.pageCount)
+                if let ink {
+                    r.strokes += addInk(ink.strokes, to: target)
+                    r.texts += addTexts(ink.texts, to: target)
                 }
             }
         }
@@ -236,6 +252,14 @@ enum GoodNotesConverter {
     struct Ink {
         var strokes: [Stroke] = []
         var texts: [TextBox] = []
+        var images: [PageImage] = []
+    }
+
+    /// 쪽에 놓인 그림: 파일, 필기 좌표계의 자리(왼쪽 위가 원점, 아래로 늘어남), 가운데를 중심으로 한 회전(라디안)
+    struct PageImage {
+        var url: URL
+        var rect: CGRect
+        var rotation: CGFloat = 0
     }
 
     /// GNText2: 글상자 (위치는 필기와 같은 좌표계의 왼쪽 위)
@@ -250,7 +274,7 @@ enum GoodNotesConverter {
         var alignment: String
     }
 
-    private static func readInk(_ file: URL, unsupported: inout [String: Int], dumps: inout [String]) -> Ink? {
+    private static func readInk(_ file: URL, dir: URL, unsupported: inout [String: Int], dumps: inout [String]) -> Ink? {
         guard let packed = try? Data(contentsOf: file), let raw = inflate(packed), let arc = KeyedArchive(raw) else { return nil }
         var out = Ink()
         // 읽지 못한 요소: 세어 두고, 이 종류를 처음 만났으면(가져오기 전체에서 3번까지) 구조를 기록해 둡니다: 다음에 읽을 수 있도록
@@ -283,6 +307,14 @@ enum GoodNotesConverter {
             case "GNDot":
                 if let c = point(arc.field(item, "center")), let r = KeyedArchive.real(arc.field(item, "radius")) {
                     out.strokes.append(Stroke(points: [c, CGPoint(x: c.x + 0.1, y: c.y)], width: CGFloat(r * 2), color: color))
+                } else { fail(cls, item) }
+            case "GNImage":
+                // 가운데 위치, 그림 크기(downSizedImageSize)에 배율을 곱한 크기, 회전
+                if let name = KeyedArchive.string(arc.field(item, "downSizedImageFileName")), let c = point(arc.field(item, "center")),
+                   let sz = point(arc.field(item, "downSizedImageSize")), let sc = KeyedArchive.real(arc.field(item, "scale")), sc > 0 {
+                    let w = sz.x * CGFloat(sc), h = sz.y * CGFloat(sc)
+                    let rot = KeyedArchive.real(arc.field(item, "rotation")) ?? 0
+                    out.images.append(PageImage(url: dir.appendingPathComponent(name), rect: CGRect(x: c.x - w / 2, y: c.y - h / 2, width: w, height: h), rotation: CGFloat(rot)))
                 } else { fail(cls, item) }
             case "GNText2":
                 if let text = KeyedArchive.string(arc.field(item, "text")), let o = point(arc.field(item, "origin")),
@@ -487,6 +519,47 @@ enum GoodNotesConverter {
         var i = 1
         while i + 1 < p.count { segs.append((p[i], p[i + 1])); i += 2 }
         return sampleQuad(start: p[0], segments: segs)
+    }
+
+    // MARK: 그림 넣기
+
+    /// 쪽 내용을 그대로(벡터 유지) 다시 그리고 그 위에 그림들을 얹은 새 쪽. 그림은 필기보다 아래에 놓입니다 (필기는 그 뒤에 주석으로 얹음).
+    /// canvasWidth: 필기 좌표계의 쪽 너비 (없으면 쪽 너비의 11/6배). 돌려주는 값: (새 쪽, 놓은 그림 수)
+    static func withImages(_ page: PDFPage, _ images: [PageImage], canvasWidth: CGFloat? = nil) -> (PDFPage?, Int) {
+        guard let ref = page.pageRef else { return (nil, 0) }
+        var box = page.bounds(for: .cropBox)
+        if page.rotation % 180 != 0 { box = CGRect(x: 0, y: 0, width: box.height, height: box.width) }
+        guard box.width > 0, box.height > 0 else { return (nil, 0) }
+        let cw = canvasWidth ?? page.bounds(for: .cropBox).width * canvasScale
+        guard cw > 0 else { return (nil, 0) }
+        let s = box.width / cw
+        var placed = 0
+        let renderer = UIGraphicsPDFRenderer(bounds: CGRect(origin: .zero, size: box.size))
+        let data = renderer.pdfData { ctx in
+            ctx.beginPage()
+            let cg = ctx.cgContext
+            cg.saveGState()
+            cg.translateBy(x: 0, y: box.height)
+            cg.scaleBy(x: 1, y: -1)
+            cg.concatenate(ref.getDrawingTransform(.cropBox, rect: CGRect(origin: .zero, size: box.size), rotate: 0, preserveAspectRatio: true))
+            cg.drawPDFPage(ref)
+            cg.restoreGState()
+            for im in images {
+                guard let img = UIImage(contentsOfFile: im.url.path) else { continue }
+                let r = CGRect(x: im.rect.minX * s, y: im.rect.minY * s, width: im.rect.width * s, height: im.rect.height * s)
+                cg.saveGState()
+                if im.rotation != 0 {
+                    cg.translateBy(x: r.midX, y: r.midY)
+                    cg.rotate(by: im.rotation)
+                    cg.translateBy(x: -r.midX, y: -r.midY)
+                }
+                img.draw(in: r)
+                cg.restoreGState()
+                placed += 1
+            }
+        }
+        guard placed > 0, let doc = PDFDocument(data: data), let np = doc.page(at: 0) else { return (nil, 0) }
+        return (np, placed)
     }
 
     // MARK: PDF에 Ink 주석으로 넣기 (이 앱이 필기를 저장하는 방식과 같음: NoteController.writeInk)
