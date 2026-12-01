@@ -241,6 +241,8 @@ struct CoverGrid: View {
 // MARK: 문서
 
 struct DocumentsTab: View {
+    /// 가져오기 메뉴에서 먼저 켜 두면 폴더·파일 창이 바로 뜹니다 (가져오기 화면의 같은 스위치와 하나)
+    @AppStorage("importOverwrite") private var importOverwrite = false
     @EnvironmentObject var library: Library
     @EnvironmentObject var ui: LibraryUI
     @State private var path: [URL] = []
@@ -276,6 +278,7 @@ struct DocumentsTab: View {
                     Spacer()
                     TopPill {
                         Menu {
+                            Toggle(isOn: $importOverwrite) { Label("이미 가져온 문서도 다시 변환해서 덮어쓰기", systemImage: "arrow.triangle.2.circlepath") }
                             Button { ui.openImport(.folder) } label: { Label("폴더 가져오기 (PDF · GoodNotes 문서)", systemImage: "folder.badge.plus") }
                             Button { ui.openImport(.files) } label: { Label("파일 가져오기 (PDF · 압축 파일)", systemImage: "doc.zipper") }
                             Button { ui.openImport(.none) } label: { Label("GoodNotes 가져오기 안내", systemImage: "questionmark.circle") }
@@ -328,6 +331,7 @@ struct DocumentsTab: View {
     private var newRow: some View {
         Menu {
             Button { creating = true } label: { Label("노트", systemImage: "square.and.pencil") }
+            Toggle(isOn: $importOverwrite) { Label("이미 가져온 문서도 다시 변환해서 덮어쓰기", systemImage: "arrow.triangle.2.circlepath") }
             Button { ui.openImport(.folder) } label: { Label("폴더 가져오기", systemImage: "square.and.arrow.down.on.square") }
             Button { ui.openImport(.files) } label: { Label("파일 가져오기 (PDF · zip)", systemImage: "doc.zipper") }
             Button { picking = true } label: { Label("PDF 한 개 가져오기", systemImage: "doc.badge.plus") }
