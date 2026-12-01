@@ -1,19 +1,35 @@
+import Compression
 import Foundation
 import PDFKit
+import UIKit
 
-/// GoodNotes 4 문서(.goodnotes 패키지)를 PDF 하나로 바꿉니다.
-/// 패키지 안: pages.record(쪽 순서) · templates.record(쪽마다 원본 PDF의 몇 번째 쪽을 배경으로 쓰는지) ·
-/// files.record(원본 PDF 파일 이름) · *.gn_pdf(원본 PDF).
-/// 쪽 구성과 배경 PDF를 그대로 옮깁니다. 필기(획)를 담은 파일이 있으면 읽지 못한다고 알립니다.
+/// GoodNotes 4 문서(.goodnotes 패키지)를 PDF 하나로 바꿉니다. 필기는 PDF의 Ink 주석으로 옮겨, 이 앱에서 지우고 옮길 수 있습니다.
+///
+/// 패키지 안 (샘플 문서 4개에서 확인한 구조):
+/// - pages.record: 쪽 순서 (각 쪽의 page_id, template_id)
+/// - templates.record: 쪽마다 배경이 원본 PDF의 몇 번째 쪽인지 (pdf_file_id, pdf_page_number)
+/// - files.record: 원본 PDF 파일 이름 (.gn_pdf 또는 .pdf)
+/// - <page_id>.annotation: 그 쪽의 필기. zlib으로 압축된 NSKeyedArchiver 파일, 획마다 가변 굵기 선(GNVariableWidthLine2) ·
+///   긴 점(GNLongDot) · 점(GNDot). 좌표는 쪽 위에서 아래로 늘어나고, 쪽 너비가 768인 좌표계 (배경 PDF 위에 겹쳐 맞는 것을 확인함)
+/// - *.index: 글자 인식(검색) 색인, preview.png: 표지 미리보기 — 쓰지 않음
 enum GoodNotesConverter {
     struct Result {
         var pdf: URL?
         var pages = 0
         var blanks = 0
+        var strokes = 0
         var notes: [String] = []
     }
 
-    private static let known: Set<String> = ["metadata.record", "preview.png", "templates.record", "files.record", "pages.record"]
+    /// 읽지 못하는 파일이 있어도 알려 줄 필요 없는 것들
+    private static func isKnown(_ name: String) -> Bool {
+        let n = name.lowercased()
+        return ["metadata.record", "preview.png", "templates.record", "files.record", "pages.record"].contains(n)
+            || n.hasSuffix(".gn_pdf") || n.hasSuffix(".pdf") || n.hasSuffix(".annotation") || n.hasSuffix(".index")
+    }
+
+    /// GoodNotes 4가 필기 좌표로 쓰는 쪽 너비
+    private static let canvasWidth: CGFloat = 768
 
     /// 패키지의 폴더(pages.record가 있는 곳): 바로 그 안이거나 한두 단계 아래
     static func packageRoot(in dir: URL) -> URL? {
@@ -27,30 +43,19 @@ enum GoodNotesConverter {
         return nil
     }
 
-    /// NSKeyedArchiver가 쓰는 UID 값 (Foundation이 값을 직접 내주지 않아 설명 문자열에서 읽음)
-    private static func uid(_ v: Any) -> Int? {
-        let s = String(describing: v)
-        guard let r = s.range(of: #"value = (\d+)"#, options: .regularExpression) else { return nil }
-        return Int(s[r].dropFirst("value = ".count))
+    private static func archive(_ dir: URL, _ name: String) -> KeyedArchive? {
+        guard let d = try? Data(contentsOf: dir.appendingPathComponent(name)) else { return nil }
+        return KeyedArchive(d)
     }
-
-    private static func objects(_ dir: URL, _ name: String) -> [Any]? {
-        guard let d = try? Data(contentsOf: dir.appendingPathComponent(name)),
-              let p = try? PropertyListSerialization.propertyList(from: d, options: [], format: nil) as? [String: Any],
-              let o = p["$objects"] as? [Any] else { return nil }
-        return o
-    }
-
-    private static func int(_ v: Any?) -> Int? { (v as? NSNumber).map { $0.intValue } }
 
     static func convert(package dir: URL, to out: URL) -> Result {
         var r = Result()
         let fm = FileManager.default
-        guard let pageObjs = objects(dir, "pages.record"), let tplObjs = objects(dir, "templates.record") else {
+        guard let pages = archive(dir, "pages.record"), let templates = archive(dir, "templates.record") else {
             r.notes.append("GoodNotes 4 형식(pages.record)이 아니라 변환하지 못했습니다. GoodNotes 5 형식일 수 있습니다.")
             return r
         }
-        let fileObjs = objects(dir, "files.record") ?? []
+        let files = archive(dir, "files.record")
 
         // 원본 PDF들
         let names = ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? []).sorted()
@@ -60,10 +65,12 @@ enum GoodNotesConverter {
         }
         // file_id → PDF
         var byID: [Int: PDFDocument] = [:]
-        for o in fileObjs {
-            guard let d = o as? [String: Any], let id = int(d["file_id"]), let u = d["filename"], let i = uid(u),
-                  i < fileObjs.count, let n = fileObjs[i] as? String, let doc = byName[n] else { continue }
-            byID[id] = doc
+        if let files {
+            for f in files.items(files.root) {
+                guard let id = KeyedArchive.int(files.field(f, "file_id")),
+                      let n = KeyedArchive.string(files.field(f, "filename")), let doc = byName[n] else { continue }
+                byID[id] = doc
+            }
         }
         func source(_ id: Int?) -> PDFDocument? {
             if let id, let d = byID[id] { return d }
@@ -72,41 +79,195 @@ enum GoodNotesConverter {
 
         // template_id → (file, page)
         var tpl: [Int: (file: Int?, page: Int?)] = [:]
-        for o in tplObjs {
-            guard let d = o as? [String: Any], let id = int(d["template_id"]) else { continue }
-            tpl[id] = (int(d["pdf_file_id"]), int(d["pdf_page_number"]))
+        for t in templates.items(templates.root) {
+            guard let id = KeyedArchive.int(templates.field(t, "template_id")) else { continue }
+            tpl[id] = (KeyedArchive.int(templates.field(t, "pdf_file_id")), KeyedArchive.int(templates.field(t, "pdf_page_number")))
         }
-        // 쪽 순서: pages.record의 배열 순서
-        var order: [Int] = []
-        for o in pageObjs {
-            guard let d = o as? [String: Any], d["page_id"] != nil, let t = int(d["template_id"]) else { continue }
-            order.append(t)
+        // 쪽 순서: pages.record 배열 순서
+        var order: [(id: Int, template: Int)] = []
+        for p in pages.items(pages.root) {
+            guard let pid = KeyedArchive.int(pages.field(p, "page_id")), let tid = KeyedArchive.int(pages.field(p, "template_id")) else { continue }
+            order.append((pid, tid))
         }
         guard !order.isEmpty else { r.notes.append("쪽 정보가 비어 있습니다."); return r }
 
         let doc = PDFDocument()
         var lastBox = CGRect(x: 0, y: 0, width: 595, height: 842)
-        for t in order {
-            if let e = tpl[t], let pn = e.page, pn >= 1, let src = source(e.file), let page = src.page(at: pn - 1), let copy = page.copy() as? PDFPage {
-                lastBox = page.bounds(for: .mediaBox)
-                doc.insert(copy, at: doc.pageCount)
+        var unsupported: [String: Int] = [:]
+        var inkFailed = 0
+        for (pid, tid) in order {
+            let page: PDFPage
+            if let e = tpl[tid], let pn = e.page, pn >= 1, let src = source(e.file), let sp = src.page(at: pn - 1), let copy = sp.copy() as? PDFPage {
+                lastBox = sp.bounds(for: .mediaBox)
+                page = copy
             } else {
                 let blank = PDFPage()
                 blank.setBounds(lastBox, for: .mediaBox)
-                doc.insert(blank, at: doc.pageCount)
+                page = blank
                 r.blanks += 1
+            }
+            doc.insert(page, at: doc.pageCount)
+            // 그 쪽의 필기
+            let inkFile = dir.appendingPathComponent("\(pid).annotation")
+            if fm.fileExists(atPath: inkFile.path) {
+                if let strokes = readStrokes(inkFile, unsupported: &unsupported) {
+                    r.strokes += addInk(strokes, to: page)
+                } else { inkFailed += 1 }
             }
         }
         guard doc.write(to: out) else { r.notes.append("PDF를 저장하지 못했습니다."); return r }
         r.pdf = out
         r.pages = doc.pageCount
-        r.notes.append("\(r.pages)쪽 PDF로 변환" + (r.blanks > 0 ? " (빈 쪽 \(r.blanks)개 포함)" : ""))
-        let extra = names.filter { !known.contains($0) && !$0.hasSuffix(".gn_pdf") && !$0.lowercased().hasSuffix(".pdf") }
-        if !extra.isEmpty {
-            r.notes.append("읽지 못한 파일 \(extra.count)개 (필기일 수 있음): " + extra.prefix(4).joined(separator: ", "))
-        } else {
-            r.notes.append("이 문서에는 필기(획)를 담은 파일이 들어 있지 않았습니다.")
+        r.notes.append("\(r.pages)쪽 PDF로 변환" + (r.blanks > 0 ? " (빈 쪽 \(r.blanks)개 포함)" : "") + ", 필기 \(r.strokes)획")
+        if inkFailed > 0 { r.notes.append("필기를 읽지 못한 쪽 \(inkFailed)개") }
+        if !unsupported.isEmpty {
+            r.notes.append("옮기지 못한 필기 요소: " + unsupported.sorted { $0.value > $1.value }.map { "\($0.key) \($0.value)개" }.joined(separator: ", "))
         }
+        let extra = names.filter { !isKnown($0) }
+        if !extra.isEmpty { r.notes.append("읽지 못한 파일 \(extra.count)개: " + extra.prefix(4).joined(separator: ", ")) }
         return r
+    }
+
+    // MARK: 필기 읽기
+
+    struct Stroke {
+        var points: [CGPoint]   // GoodNotes 좌표 (너비 768, 위에서 아래로)
+        var width: CGFloat
+        var color: UIColor
+    }
+
+    private static func readStrokes(_ file: URL, unsupported: inout [String: Int]) -> [Stroke]? {
+        guard let packed = try? Data(contentsOf: file), let raw = inflate(packed), let arc = KeyedArchive(raw) else { return nil }
+        var out: [Stroke] = []
+        for item in arc.items(arc.field(arc.root, "objects")) {
+            let cls = arc.className(item) ?? "알 수 없음"
+            let color = color(arc, arc.field(item, "cicolor"))
+            switch cls {
+            case "GNVariableWidthLine2":
+                if case .data(let blob)? = arc.field(item, "d"), let s = centerline(blob) {
+                    out.append(Stroke(points: s.points, width: s.width, color: color))
+                } else { unsupported[cls, default: 0] += 1 }
+            case "GNLongDot":
+                if let a = point(arc.field(item, "c1")), let b = point(arc.field(item, "c2")),
+                   let r1 = KeyedArchive.real(arc.field(item, "r1")), let r2 = KeyedArchive.real(arc.field(item, "r2")) {
+                    let b2 = (a == b) ? CGPoint(x: b.x + 0.1, y: b.y) : b
+                    out.append(Stroke(points: [a, b2], width: CGFloat(r1 + r2), color: color))
+                } else { unsupported[cls, default: 0] += 1 }
+            case "GNDot":
+                if let c = point(arc.field(item, "center")), let r = KeyedArchive.real(arc.field(item, "radius")) {
+                    out.append(Stroke(points: [c, CGPoint(x: c.x + 0.1, y: c.y)], width: CGFloat(r * 2), color: color))
+                } else { unsupported[cls, default: 0] += 1 }
+            default:
+                unsupported[cls, default: 0] += 1
+            }
+        }
+        return out
+    }
+
+    /// "{449.39, 56.52}" → 점
+    private static func point(_ v: BValue?) -> CGPoint? {
+        guard case .string(let s)? = v else { return nil }
+        let nums = s.trimmingCharacters(in: CharacterSet(charactersIn: "{} ")).split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+        return nums.count == 2 ? CGPoint(x: nums[0], y: nums[1]) : nil
+    }
+
+    private static func color(_ arc: KeyedArchive, _ v: BValue?) -> UIColor {
+        guard let r = KeyedArchive.real(arc.field(v, "red")), let g = KeyedArchive.real(arc.field(v, "green")),
+              let b = KeyedArchive.real(arc.field(v, "blue")) else { return .black }
+        let a = KeyedArchive.real(arc.field(v, "alpha")) ?? 1
+        return UIColor(red: CGFloat(r), green: CGFloat(g), blue: CGFloat(b), alpha: CGFloat(a))
+    }
+
+    /// zlib(2바이트 머리 + 압축 + 4바이트 검사값)을 풉니다. Apple의 압축 API는 머리와 검사값이 없는 deflate를 읽습니다.
+    private static func inflate(_ d: Data) -> Data? {
+        guard d.count > 6, d[d.startIndex] & 0x0F == 8 else { return nil }
+        let body = d.subdata(in: (d.startIndex + 2)..<(d.endIndex - 4))
+        return try? (body as NSData).decompressed(using: .zlib) as Data
+    }
+
+    /// 획의 'd' 값: "tpl\0" + 길이 + 서식 "A(S(uu))A(S(uu))A(v)" + [개수, (x, y) float32 쌍들] 두 묶음(획 양쪽 가장자리) + 나머지.
+    /// 두 가장자리의 가운데를 이은 선과 두 가장자리 사이의 평균 폭으로 바꿉니다.
+    private static func centerline(_ b: Data) -> (points: [CGPoint], width: CGFloat)? {
+        let bytes = [UInt8](b)
+        guard bytes.count > 40, bytes[0] == 0x74, bytes[1] == 0x70, bytes[2] == 0x6c, bytes[3] == 0 else { return nil }
+        var i = 8
+        while i < bytes.count, bytes[i] != 0 { i += 1 }
+        guard i + 1 < bytes.count, String(decoding: bytes[8..<i], as: UTF8.self).hasPrefix("A(S(uu))A(S(uu))") else { return nil }
+        i += 1
+
+        func u32() -> Int? {
+            guard i + 4 <= bytes.count else { return nil }
+            let v = Int(bytes[i]) | Int(bytes[i + 1]) << 8 | Int(bytes[i + 2]) << 16 | Int(bytes[i + 3]) << 24
+            i += 4
+            return v
+        }
+        func f32(_ at: Int) -> CGFloat {
+            let bits = UInt32(bytes[at]) | UInt32(bytes[at + 1]) << 8 | UInt32(bytes[at + 2]) << 16 | UInt32(bytes[at + 3]) << 24
+            return CGFloat(Float(bitPattern: bits))
+        }
+        func edge() -> [CGPoint]? {
+            guard let n = u32(), n >= 0, n < 100_000, i + n * 8 <= bytes.count else { return nil }
+            var pts: [CGPoint] = []
+            pts.reserveCapacity(n)
+            for k in 0..<n { pts.append(CGPoint(x: f32(i + k * 8), y: f32(i + k * 8 + 4))) }
+            i += n * 8
+            return pts
+        }
+        guard let a = edge(), let c = edge(), a.count + c.count >= 2 else { return nil }
+        if a.count < 2 || c.count < 2 {
+            let one = a.count >= c.count ? a : c
+            return (one.count == 1 ? [one[0], CGPoint(x: one[0].x + 0.1, y: one[0].y)] : one, 1)
+        }
+        let n = max(a.count, c.count)
+        let ra = resample(a, n), rc = resample(c, n)
+        var mid: [CGPoint] = [], total: CGFloat = 0
+        for k in 0..<n {
+            mid.append(CGPoint(x: (ra[k].x + rc[k].x) / 2, y: (ra[k].y + rc[k].y) / 2))
+            total += hypot(ra[k].x - rc[k].x, ra[k].y - rc[k].y)
+        }
+        return (mid, max(0.6, total / CGFloat(n)))
+    }
+
+    /// 점 목록을 길이 비례로 n개로 다시 뽑습니다
+    private static func resample(_ p: [CGPoint], _ n: Int) -> [CGPoint] {
+        guard p.count != n, p.count >= 2, n >= 2 else { return p }
+        var cum: [CGFloat] = [0]
+        for k in 1..<p.count { cum.append(cum[k - 1] + hypot(p[k].x - p[k - 1].x, p[k].y - p[k - 1].y)) }
+        let total = cum[cum.count - 1]
+        guard total > 0 else { return Array(repeating: p[0], count: n) }
+        var out: [CGPoint] = []
+        var seg = 1
+        for k in 0..<n {
+            let d = total * CGFloat(k) / CGFloat(n - 1)
+            while seg < p.count - 1, cum[seg] < d { seg += 1 }
+            let span = cum[seg] - cum[seg - 1]
+            let t = span > 0 ? (d - cum[seg - 1]) / span : 0
+            out.append(CGPoint(x: p[seg - 1].x + (p[seg].x - p[seg - 1].x) * t, y: p[seg - 1].y + (p[seg].y - p[seg - 1].y) * t))
+        }
+        return out
+    }
+
+    // MARK: PDF에 Ink 주석으로 넣기 (이 앱이 필기를 저장하는 방식과 같음: NoteController.writeInk)
+
+    private static func addInk(_ strokes: [Stroke], to page: PDFPage) -> Int {
+        let b = page.bounds(for: .cropBox)
+        guard b.width > 0 else { return 0 }
+        let s = b.width / canvasWidth
+        var n = 0
+        for st in strokes where st.points.count >= 2 {
+            let a = PDFAnnotation(bounds: b, forType: .ink, withProperties: nil)
+            let path = UIBezierPath()
+            let first = st.points[0]
+            path.move(to: CGPoint(x: first.x * s, y: b.height - first.y * s))
+            for q in st.points.dropFirst() { path.addLine(to: CGPoint(x: q.x * s, y: b.height - q.y * s)) }
+            a.add(path)
+            a.color = st.color
+            let border = PDFBorder()
+            border.lineWidth = max(0.5, st.width * s)
+            a.border = border
+            page.addAnnotation(a)
+            n += 1
+        }
+        return n
     }
 }

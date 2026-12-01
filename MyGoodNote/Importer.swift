@@ -210,7 +210,7 @@ final class ImportModel: ObservableObject {
         let fm = FileManager.default
         var packages: [[String]] = []   // 풀어 놓은 GoodNotes 문서(.goodnotes)의 경로
         for entry in archive where entry.type == .file {
-            let parts = entry.path.split(separator: "/").map(String.init).filter { $0 != "" && $0 != "." && $0 != ".." }
+            let parts = ImportModel.safeParts(entry.path)
             guard let last = parts.last else { continue }
             if parts.contains("__MACOSX") || last.hasPrefix("._") { continue }
             let dest = parts.reduce(dir) { $0.appendingPathComponent($1) }
@@ -270,6 +270,17 @@ final class ImportModel: ObservableObject {
         if c.pdf != nil { r.extracted += 1; r.converted += 1 }
         // 원본 조각들은 지웁니다(그 안의 PDF가 필기 없이 따로 가져와지지 않도록)
         try? fm.removeItem(at: path); if root != path { try? fm.removeItem(at: root) }
+    }
+
+    /// 압축 안의 경로를 조각으로: 빈 조각, ".", ".." 는 버립니다(압축 밖으로 나가는 경로 방지)
+    static func safeParts(_ path: String) -> [String] {
+        var out: [String] = []
+        for sub in path.split(separator: "/") {
+            let part = String(sub)
+            if part.isEmpty || part == "." || part == ".." { continue }
+            out.append(part)
+        }
+        return out
     }
 
     /// 이름 비교용: 대소문자, 앞뒤 공백, 끝의 " (1)" 번호를 무시
