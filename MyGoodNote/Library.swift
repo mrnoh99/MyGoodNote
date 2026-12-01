@@ -216,4 +216,7 @@ final class Library: ObservableObject {
     }
 
     func forgetThumbnail(_ item: NoteItem) { thumbs.removeObject(forKey: item.url as NSURL) }
+
+    /// 파일이 바뀐 뒤(다시 변환해 덮어쓴 뒤) 표지 그림을 새로 만들게 함
+    func clearThumbnails() { thumbs.removeAllObjects() }
 }

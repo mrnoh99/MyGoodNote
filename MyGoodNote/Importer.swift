@@ -29,6 +29,9 @@ final class ImportModel: ObservableObject {
     /// 가져올 문서의 전체 개수 (폴더를 고른 경우에만 미리 압니다. 0이면 모름)
     @Published var total = 0
     @Published var skipped = 0
+    /// 이미 가져온 문서도 다시 변환해 덮어씀 (필기를 새로 읽을 수 있게 된 뒤 갱신하려고)
+    @Published var overwrite = false
+    private var redoRun = false
     @Published var copied = 0
     @Published var duplicates = 0
     @Published var failed = 0
@@ -148,7 +151,7 @@ final class ImportModel: ObservableObject {
                 if self.cancelled { break }
                 n += 1
                 let relPDF = ((d.rel as NSString).deletingPathExtension) + ".pdf"
-                if ImportModel.alreadyImported(relPDF) { DispatchQueue.main.async { self.skipped += 1 }; continue }
+                if !self.redoRun, ImportModel.alreadyImported(relPDF) { DispatchQueue.main.async { self.skipped += 1 }; continue }
                 self.say("\(n) / \(all)  \(d.rel)")
                 autoreleasepool { self.convertCopy(of: d.url, rel: d.rel, work: work, emit: emit) }
             }
@@ -161,7 +164,7 @@ final class ImportModel: ObservableObject {
                 if lower.hasSuffix(".goodnotes.zip") {
                     let title = String(z.url.lastPathComponent.dropLast(".goodnotes.zip".count))
                     let relPDF = (Array(parent) + [title + ".pdf"]).joined(separator: "/")
-                    if ImportModel.alreadyImported(relPDF) { DispatchQueue.main.async { self.skipped += 1 }; continue }
+                    if !self.redoRun, ImportModel.alreadyImported(relPDF) { DispatchQueue.main.async { self.skipped += 1 }; continue }
                 }
                 self.say("\(n) / \(all)  \(z.rel)")
                 autoreleasepool {
@@ -376,6 +379,7 @@ final class ImportModel: ObservableObject {
         GoodNotesConverter.resetDumps()
         UIApplication.shared.isIdleTimerDisabled = true // 오래 걸려도 화면이 꺼지지 않게
         resetFlags()
+        redoRun = overwrite
         currentDoc = ""; currentStep = ""; currentSince = nil
         GoodNotesConverter.shouldStop = { [weak self] in self?.stopFlag ?? false }
         GoodNotesConverter.stepHandler = { [weak self] s in self?.setStep(s) }
@@ -426,7 +430,7 @@ final class ImportModel: ObservableObject {
                     self.note("\(rel): 파일을 읽지 못했습니다 — \(hr.error ?? "알 수 없음")"); self.fail(); try? fm.removeItem(at: tmp); return
                 }
                 // 변환해서 만든 파일이 지난번에 가져온 자리에 이미 있으면 다시 만들지 않습니다(변환 결과는 매번 조금씩 달라 해시로는 같은 파일로 안 보입니다)
-                if owned, !madeNow.contains(rel), ImportModel.alreadyImported(rel) {
+                if owned, !redoRun, !madeNow.contains(rel), ImportModel.alreadyImported(rel) {
                     self.addLog("건너뜀(이미 있음) \(rel)")
                     DispatchQueue.main.async { self.skipped += 1 }
                     try? fm.removeItem(at: tmp)
@@ -438,7 +442,14 @@ final class ImportModel: ObservableObject {
                     try? fm.removeItem(at: tmp)
                     return
                 }
-                let dest = ImportModel.freeURL(target.appendingPathComponent(rel))
+                let dest0 = target.appendingPathComponent(rel)
+                let dest: URL
+                if redoRun, owned, !madeNow.contains(rel), fm.fileExists(atPath: dest0.path) {
+                    try? fm.removeItem(at: dest0) // 다시 변환한 문서: 같은 이름 뒤에 번호를 붙이지 않고 덮어씁니다
+                    dest = dest0
+                } else {
+                    dest = ImportModel.freeURL(dest0)
+                }
                 do {
                     try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
                     try fm.moveItem(at: tmp, to: dest)
@@ -450,7 +461,7 @@ final class ImportModel: ObservableObject {
                 madeNow.insert(rel)
                 self.addLog("가져옴 \(rel)")
                 let key = ImportModel.key(((rel as NSString).lastPathComponent as NSString).deletingPathExtension)
-                if let other = byName[key], other.hash != h {
+                if let other = byName[key], other.hash != h, other.url != dest {
                     let pair = ImportModel.pair(new: dest, existing: other.url)
                     DispatchQueue.main.async { self.pairs.append(pair) }
                 } else if byName[key] == nil {
@@ -468,6 +479,7 @@ final class ImportModel: ObservableObject {
                 self.currentDoc = ""; self.currentStep = ""; self.currentSince = nil
                 GoodNotesConverter.shouldStop = { false }
                 GoodNotesConverter.stepHandler = { _ in }
+                library.clearThumbnails()
                 library.reload()
             }
         }
@@ -719,6 +731,14 @@ struct ImportSheet: View {
                     }
                     if !model.pairs.isEmpty { pairsView }
                     if model.running || model.finished || !model.log.isEmpty { diagnosticsButtons }
+
+                    Toggle(isOn: $model.overwrite) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("이미 가져온 문서도 다시 변환해서 덮어쓰기").font(.subheadline)
+                            Text("필기 읽는 방법이 좋아진 뒤 이전에 가져온 문서를 새로 만들 때 켭니다. 켜면 오래 걸립니다.").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .disabled(model.running)
 
                     Button { pickingFolder = true } label: {
                         Label(model.finished ? "다른 폴더 가져오기" : "폴더 선택 (PDF · GoodNotes 문서)", systemImage: "folder.badge.plus").frame(maxWidth: .infinity)

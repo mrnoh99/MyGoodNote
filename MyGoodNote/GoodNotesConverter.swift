@@ -18,6 +18,7 @@ enum GoodNotesConverter {
         var pages = 0
         var blanks = 0
         var strokes = 0
+        var texts = 0
         var notes: [String] = []
         /// 읽지 못한 필기 요소의 구조(진단용): 요소 종류마다 처음 몇 개만
         var dumps: [String] = []
@@ -111,7 +112,7 @@ enum GoodNotesConverter {
         func finish(pages: Int, how: String) -> Result {
             r.pdf = out
             r.pages = pages
-            r.notes.append("\(pages)쪽 PDF로 변환" + how + ", 필기 \(r.strokes)획")
+            r.notes.append("\(pages)쪽 PDF로 변환" + how + ", 필기 \(r.strokes)획" + (r.texts > 0 ? ", 글상자 \(r.texts)개" : ""))
             if inkFailed > 0 { r.notes.append("필기를 읽지 못한 쪽 \(inkFailed)개") }
             if !unsupported.isEmpty {
                 r.notes.append("옮기지 못한 필기 요소: " + unsupported.sorted { $0.value > $1.value }.map { "\($0.key) \($0.value)개" }.joined(separator: ", "))
@@ -135,14 +136,14 @@ enum GoodNotesConverter {
         let doc: PDFDocument
         if let src = same {
             stepHandler("필기 읽는 중")
-            var perPage: [(index: Int, strokes: [Stroke])] = []
+            var perPage: [(index: Int, ink: Ink)] = []
             for (idx, entry) in order.enumerated() {
                 if shouldStop() { r.notes.append("사용자가 이 문서를 건너뛰었습니다 (\(idx)/\(order.count)쪽까지 진행)"); return r }
                 let inkFile = dir.appendingPathComponent("\(entry.id).annotation")
                 guard fm.fileExists(atPath: inkFile.path) else { continue }
-                if let strokes = readStrokes(inkFile, unsupported: &unsupported, dumps: &r.dumps) { perPage.append((idx, strokes)) } else { inkFailed += 1 }
+                if let ink = readInk(inkFile, unsupported: &unsupported, dumps: &r.dumps) { perPage.append((idx, ink)) } else { inkFailed += 1 }
             }
-            if perPage.reduce(0, { $0 + $1.strokes.count }) == 0, let url = urlOfDoc[ObjectIdentifier(src)] {
+            if perPage.reduce(0, { $0 + $1.ink.strokes.count + $1.ink.texts.count }) == 0, let url = urlOfDoc[ObjectIdentifier(src)] {
                 // 필기가 없음: 원본 파일을 그대로 복사 (즉시 끝남, 내용도 그대로)
                 stepHandler("원본 PDF 복사 중 (\(src.pageCount)쪽)")
                 try? fm.removeItem(at: out)
@@ -153,8 +154,8 @@ enum GoodNotesConverter {
                 return finish(pages: src.pageCount, how: " (원본 그대로)")
             }
             // 필기가 있음: 원본 쪽에 바로 필기를 얹어 저장 (쪽을 복사하지 않음)
-            for (idx, strokes) in perPage {
-                if let p = src.page(at: idx) { r.strokes += addInk(strokes, to: p) }
+            for (idx, ink) in perPage {
+                if let p = src.page(at: idx) { r.strokes += addInk(ink.strokes, to: p); r.texts += addTexts(ink.texts, to: p) }
             }
             doc = src
         } else {
@@ -177,13 +178,14 @@ enum GoodNotesConverter {
                 doc.insert(page, at: doc.pageCount)
                 let inkFile = dir.appendingPathComponent("\(pid).annotation")
                 if fm.fileExists(atPath: inkFile.path) {
-                    if let strokes = readStrokes(inkFile, unsupported: &unsupported, dumps: &r.dumps) {
-                        r.strokes += addInk(strokes, to: page)
+                    if let ink = readInk(inkFile, unsupported: &unsupported, dumps: &r.dumps) {
+                        r.strokes += addInk(ink.strokes, to: page)
+                        r.texts += addTexts(ink.texts, to: page)
                     } else { inkFailed += 1 }
                 }
             }
         }
-        stepHandler("PDF 저장 중 (\(doc.pageCount)쪽, 필기 \(r.strokes)획)")
+        stepHandler("PDF 저장 중 (\(doc.pageCount)쪽, 필기 \(r.strokes)획, 글상자 \(r.texts)개)")
         guard let wrote = interruptibleWrite(doc, to: out) else {
             r.notes.append("사용자가 저장 단계에서 이 문서를 건너뛰었습니다 (\(doc.pageCount)쪽)")
             return r
@@ -217,36 +219,109 @@ enum GoodNotesConverter {
         var color: UIColor
     }
 
-    private static func readStrokes(_ file: URL, unsupported: inout [String: Int], dumps: inout [String]) -> [Stroke]? {
+    /// 한 쪽의 필기: 획들과 글상자들
+    struct Ink {
+        var strokes: [Stroke] = []
+        var texts: [TextBox] = []
+    }
+
+    /// GNText2: 글상자 (위치는 필기와 같은 좌표계의 왼쪽 위)
+    struct TextBox {
+        var text: String
+        var origin: CGPoint
+        var width: CGFloat
+        var fontName: String
+        var fontSize: CGFloat
+        var padding: CGFloat
+        var color: UIColor
+        var alignment: String
+    }
+
+    private static func readInk(_ file: URL, unsupported: inout [String: Int], dumps: inout [String]) -> Ink? {
         guard let packed = try? Data(contentsOf: file), let raw = inflate(packed), let arc = KeyedArchive(raw) else { return nil }
-        var out: [Stroke] = []
+        var out = Ink()
+        // 읽지 못한 요소: 세어 두고, 이 종류를 처음 만났으면(가져오기 전체에서 3번까지) 구조를 기록해 둡니다: 다음에 읽을 수 있도록
+        func fail(_ cls: String, _ item: BValue) {
+            unsupported[cls, default: 0] += 1
+            if dumpBudget[cls, default: 0] < 3 {
+                dumpBudget[cls, default: 0] += 1
+                dumps.append("구조 " + describe(arc, item, depth: 0))
+            }
+        }
         for item in arc.items(arc.field(arc.root, "objects")) {
             let cls = arc.className(item) ?? "알 수 없음"
             let color = color(arc, arc.field(item, "cicolor"))
             switch cls {
             case "GNVariableWidthLine2":
                 if case .data(let blob)? = arc.field(item, "d"), let s = centerline(blob) {
-                    out.append(Stroke(points: s.points, width: s.width, color: color))
-                } else { unsupported[cls, default: 0] += 1 }
+                    out.strokes.append(Stroke(points: s.points, width: s.width, color: color))
+                } else { fail(cls, item) }
+            case "GNQuadraticLine2":
+                // p: 점 목록(x, y 실수 쌍), t: 굵기. 점들은 둥글게 이어서 그립니다
+                if case .data(let blob)? = arc.field(item, "p"), let pts = quadraticPoints(blob), let t = KeyedArchive.real(arc.field(item, "t")) {
+                    out.strokes.append(Stroke(points: smooth(pts), width: CGFloat(t), color: color))
+                } else { fail(cls, item) }
             case "GNLongDot":
                 if let a = point(arc.field(item, "c1")), let b = point(arc.field(item, "c2")),
                    let r1 = KeyedArchive.real(arc.field(item, "r1")), let r2 = KeyedArchive.real(arc.field(item, "r2")) {
                     let b2 = (a == b) ? CGPoint(x: b.x + 0.1, y: b.y) : b
-                    out.append(Stroke(points: [a, b2], width: CGFloat(r1 + r2), color: color))
-                } else { unsupported[cls, default: 0] += 1 }
+                    out.strokes.append(Stroke(points: [a, b2], width: CGFloat(r1 + r2), color: color))
+                } else { fail(cls, item) }
             case "GNDot":
                 if let c = point(arc.field(item, "center")), let r = KeyedArchive.real(arc.field(item, "radius")) {
-                    out.append(Stroke(points: [c, CGPoint(x: c.x + 0.1, y: c.y)], width: CGFloat(r * 2), color: color))
-                } else { unsupported[cls, default: 0] += 1 }
+                    out.strokes.append(Stroke(points: [c, CGPoint(x: c.x + 0.1, y: c.y)], width: CGFloat(r * 2), color: color))
+                } else { fail(cls, item) }
+            case "GNText2":
+                if let text = KeyedArchive.string(arc.field(item, "text")), let o = point(arc.field(item, "origin")),
+                   let w = KeyedArchive.real(arc.field(item, "width")), let size = KeyedArchive.real(arc.field(item, "fontSize")) {
+                    out.texts.append(TextBox(text: text, origin: o, width: CGFloat(w), fontName: KeyedArchive.string(arc.field(item, "fontName")) ?? "",
+                                             fontSize: CGFloat(size), padding: point(arc.field(item, "paddingSize")).map { $0.x } ?? 10,
+                                             color: color, alignment: KeyedArchive.string(arc.field(item, "alignment")) ?? "left"))
+                } else { fail(cls, item) }
             default:
-                unsupported[cls, default: 0] += 1
-                // 이 종류를 처음 만났으면(가져오기 전체에서 3번까지) 구조를 기록해 둡니다: 다음에 읽을 수 있도록
-                if dumpBudget[cls, default: 0] < 3 {
-                    dumpBudget[cls, default: 0] += 1
-                    dumps.append("구조 " + describe(arc, item, depth: 0))
-                }
+                fail(cls, item)
             }
         }
+        return out
+    }
+
+    /// GNQuadraticLine2의 p: "tpl\0" + 길이 + 서식 "A(S(uu))A(v)" + [점 개수, (x, y) float32 쌍들] + [나머지 묶음의 개수]
+    private static func quadraticPoints(_ b: Data) -> [CGPoint]? {
+        let bytes = [UInt8](b)
+        guard bytes.count > 25, bytes[0] == 0x74, bytes[1] == 0x70, bytes[2] == 0x6c, bytes[3] == 0 else { return nil }
+        var i = 8
+        while i < bytes.count, bytes[i] != 0 { i += 1 }
+        guard i + 5 < bytes.count, String(decoding: bytes[8..<i], as: UTF8.self).hasPrefix("A(S(uu))") else { return nil }
+        i += 1
+        let n = Int(bytes[i]) | Int(bytes[i + 1]) << 8 | Int(bytes[i + 2]) << 16 | Int(bytes[i + 3]) << 24
+        i += 4
+        guard n >= 1, n < 100_000, i + n * 8 <= bytes.count else { return nil }
+        func f32(_ at: Int) -> CGFloat {
+            let bits = UInt32(bytes[at]) | UInt32(bytes[at + 1]) << 8 | UInt32(bytes[at + 2]) << 16 | UInt32(bytes[at + 3]) << 24
+            return CGFloat(Float(bitPattern: bits))
+        }
+        var pts: [CGPoint] = []
+        pts.reserveCapacity(n)
+        for k in 0..<n { pts.append(CGPoint(x: f32(i + k * 8), y: f32(i + k * 8 + 4))) }
+        // 한 점뿐이면 점으로 그립니다
+        return pts.count == 1 ? [pts[0], CGPoint(x: pts[0].x + 0.1, y: pts[0].y)] : pts
+    }
+
+    /// 점들의 가운데를 이어 가며 둥글게(2차 곡선) 그려, 곡선 위의 점들로 바꿉니다 (PDF 필기 주석은 꺾은선만 받음)
+    private static func smooth(_ p: [CGPoint]) -> [CGPoint] {
+        guard p.count >= 3 else { return p }
+        var out: [CGPoint] = [p[0]]
+        var start = p[0]
+        for i in 1..<(p.count - 1) {
+            let c = p[i]
+            let end = CGPoint(x: (p[i].x + p[i + 1].x) / 2, y: (p[i].y + p[i + 1].y) / 2)
+            for k in 1...4 {
+                let t = CGFloat(k) / 4, u = 1 - t
+                out.append(CGPoint(x: u * u * start.x + 2 * u * t * c.x + t * t * end.x, y: u * u * start.y + 2 * u * t * c.y + t * t * end.y))
+            }
+            start = end
+        }
+        out.append(p[p.count - 1])
         return out
     }
 
@@ -367,6 +442,37 @@ enum GoodNotesConverter {
     }
 
     // MARK: PDF에 Ink 주석으로 넣기 (이 앱이 필기를 저장하는 방식과 같음: NoteController.writeInk)
+
+    /// 글상자를 PDF의 글상자(FreeText) 주석으로 넣습니다. 높이는 글 길이에서 계산합니다.
+    private static func addTexts(_ texts: [TextBox], to page: PDFPage) -> Int {
+        let b = page.bounds(for: .cropBox)
+        guard b.width > 0 else { return 0 }
+        let s = b.width / canvasWidth
+        var n = 0
+        for t in texts where !t.text.isEmpty {
+            let size = max(4, t.fontSize * s)
+            let font = UIFont(name: t.fontName, size: size) ?? UIFont.systemFont(ofSize: size)
+            let pad = t.padding * s
+            let w = max(20, t.width * s)
+            let box = (t.text as NSString).boundingRect(with: CGSize(width: max(10, w - 2 * pad), height: .greatestFiniteMagnitude),
+                                                        options: [.usesLineFragmentOrigin], attributes: [.font: font], context: nil)
+            let h = ceil(box.height) + 2 * pad
+            // 왼쪽 위(y 아래로) → PDF 좌표(y 위로)
+            let frame = CGRect(x: b.minX + t.origin.x * s, y: b.maxY - t.origin.y * s - h, width: w, height: h)
+            let a = PDFAnnotation(bounds: frame, forType: .freeText, withProperties: nil)
+            a.contents = t.text
+            a.font = font
+            a.fontColor = t.color
+            a.color = .clear
+            switch t.alignment { case "center": a.alignment = .center; case "right": a.alignment = .right; default: a.alignment = .left }
+            let border = PDFBorder()
+            border.lineWidth = 0
+            a.border = border
+            page.addAnnotation(a)
+            n += 1
+        }
+        return n
+    }
 
     private static func addInk(_ strokes: [Stroke], to page: PDFPage) -> Int {
         let b = page.bounds(for: .cropBox)
