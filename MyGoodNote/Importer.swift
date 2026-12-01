@@ -80,6 +80,8 @@ final class ImportModel: ObservableObject {
     }
 
     static let folderName = "GoodNotes 가져옴"
+    /// 진단에 찍어 어느 빌드인지 알아보기 위한 표식 (기능을 바꿀 때마다 올립니다)
+    static let buildTag = "r14 필기·글상자·덮어쓰기"
 
     /// 가져올 파일 하나를 넘겨주는 함수: (파일, 가져온 뒤의 상대 경로, 이 앱이 만든 임시 파일인지)
     typealias Emit = (_ url: URL, _ rel: String, _ owned: Bool) -> Void
@@ -375,7 +377,7 @@ final class ImportModel: ObservableObject {
         running = true; finished = false
         found = 0; total = 0; skipped = 0; copied = 0; duplicates = 0; failed = 0; pairs = []; messages = []; log = []
         status = "시작하는 중…"
-        addLog("가져오기 시작")
+        addLog("가져오기 시작 · 빌드 \(ImportModel.buildTag) · 다시 변환해 덮어쓰기 \(overwrite ? "켜짐" : "꺼짐")")
         GoodNotesConverter.resetDumps()
         UIApplication.shared.isIdleTimerDisabled = true // 오래 걸려도 화면이 꺼지지 않게
         resetFlags()
@@ -539,7 +541,7 @@ final class ImportModel: ObservableObject {
         let values = try? URL(fileURLWithPath: NSHomeDirectory()).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
         let free: Int64? = values?.volumeAvailableCapacityForImportantUsage
         var t = "MyGoodNotes 가져오기 진단\n"
-        t += "앱 \(info?["CFBundleShortVersionString"] as? String ?? "?") (\(info?["CFBundleVersion"] as? String ?? "?"))\n"
+        t += "앱 \(info?["CFBundleShortVersionString"] as? String ?? "?") (\(info?["CFBundleVersion"] as? String ?? "?")) · 빌드 \(ImportModel.buildTag) · 다시 변환해 덮어쓰기 \(overwrite ? "켜짐" : "꺼짐")\n"
         t += "기기 \(UIDevice.current.model) · \(UIDevice.current.systemName) \(UIDevice.current.systemVersion)\n"
         t += "남은 저장 공간 \(free.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "알 수 없음")\n"
         t += "iCloud \(library.iCloudReady ? "연결됨" : "연결 안 됨") · 라이브러리 \(Library.folder.path)\n"
