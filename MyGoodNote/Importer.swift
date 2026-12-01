@@ -430,7 +430,7 @@ final class ImportModel: ObservableObject {
                     self.note("\(rel): 파일을 읽지 못했습니다 — \(hr.error ?? "알 수 없음")"); self.fail(); try? fm.removeItem(at: tmp); return
                 }
                 // 변환해서 만든 파일이 지난번에 가져온 자리에 이미 있으면 다시 만들지 않습니다(변환 결과는 매번 조금씩 달라 해시로는 같은 파일로 안 보입니다)
-                if owned, !redoRun, !madeNow.contains(rel), ImportModel.alreadyImported(rel) {
+                if owned, !self.redoRun, !madeNow.contains(rel), ImportModel.alreadyImported(rel) {
                     self.addLog("건너뜀(이미 있음) \(rel)")
                     DispatchQueue.main.async { self.skipped += 1 }
                     try? fm.removeItem(at: tmp)
@@ -444,7 +444,7 @@ final class ImportModel: ObservableObject {
                 }
                 let dest0 = target.appendingPathComponent(rel)
                 let dest: URL
-                if redoRun, owned, !madeNow.contains(rel), fm.fileExists(atPath: dest0.path) {
+                if self.redoRun, owned, !madeNow.contains(rel), fm.fileExists(atPath: dest0.path) {
                     try? fm.removeItem(at: dest0) // 다시 변환한 문서: 같은 이름 뒤에 번호를 붙이지 않고 덮어씁니다
                     dest = dest0
                 } else {
