@@ -95,6 +95,10 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
     private var hiddenInk: [ObjectIdentifier: [PDFAnnotation]] = [:]
     private var importedViews: [ObjectIdentifier: ImportedInkView] = [:]
     private var ownEraser: [ObjectIdentifier: UILongPressGestureRecognizer] = [:]
+    /// the eraser's width in page points (the circle at the pen's tip shows it)
+    private let eraserSize: CGFloat = 22
+    private let eraserRing = UIView()
+    private var eraserHover: UIHoverGestureRecognizer?
     private var dirty = false
     /// a change the quick save cannot write (pages added, moved, turned or deleted, bookmarks, text marks, text boxes)
     private var structural = false
@@ -646,7 +650,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         case .marker: return PKInkingTool(.pen, color: markerColor.withAlphaComponent(0.4), width: markerWidth)
         case .eraser:
             // the eraser takes away what it passes over (GoodNotes' way); the vector eraser took a whole stroke
-            if #available(iOS 16.4, *) { return PKEraserTool(.bitmap, width: 22) }
+            if #available(iOS 16.4, *) { return PKEraserTool(.bitmap, width: eraserSize) }
             return PKEraserTool(.bitmap)
         case .lasso: return PKLassoTool()
         case .select, .text, .laser: return PKInkingTool(.pen, color: penColor, width: penWidth * 1.6)
@@ -1370,6 +1374,13 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
     /// a finger that scrolls is left alone
     private func configureEraser(_ er: UILongPressGestureRecognizer) {
         er.isEnabled = writing && tool == .eraser
+        if eraserHover == nil {
+            let h = UIHoverGestureRecognizer(target: self, action: #selector(eraserHovered(_:)))
+            view.addGestureRecognizer(h)
+            eraserHover = h
+        }
+        eraserHover?.isEnabled = writing && tool == .eraser
+        if !(writing && tool == .eraser) { eraserRing.isHidden = true }
         let pencil = NSNumber(value: UITouch.TouchType.pencil.rawValue), finger = NSNumber(value: UITouch.TouchType.direct.rawValue)
         er.allowedTouchTypes = pencilOnly ? [pencil] : [finger, pencil]
         if !er.isEnabled { pdfScroll?.isScrollEnabled = true }
@@ -1387,7 +1398,42 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
     }
 
     /// the eraser over the page's own strokes: what it passes over goes, as in GoodNotes, the rest of a stroke stays (as strokes of its own)
+    /// a small circle at the pen's tip as wide as the eraser (a pencil hovering over the page shows it too)
+    private func showEraserRing(at p: CGPoint) {
+        if eraserRing.superview == nil {
+            eraserRing.isUserInteractionEnabled = false
+            eraserRing.backgroundColor = UIColor(white: 1, alpha: 0.12)
+            eraserRing.layer.borderWidth = 1.5
+            eraserRing.layer.borderColor = UIColor(white: 0.25, alpha: 0.9).cgColor
+            eraserRing.layer.shadowColor = UIColor.white.cgColor
+            eraserRing.layer.shadowOpacity = 0.9
+            eraserRing.layer.shadowRadius = 0
+            eraserRing.layer.shadowOffset = .zero
+            view.addSubview(eraserRing)
+        }
+        let d = max(8, eraserSize * pdfView.scaleFactor)
+        eraserRing.bounds = CGRect(x: 0, y: 0, width: d, height: d)
+        eraserRing.layer.cornerRadius = d / 2
+        eraserRing.center = p
+        eraserRing.isHidden = false
+        view.bringSubviewToFront(eraserRing)
+    }
+
+    @objc private func eraserHovered(_ g: UIHoverGestureRecognizer) {
+        guard tool == .eraser, writing else { eraserRing.isHidden = true; return }
+        switch g.state {
+        case .began, .changed: showEraserRing(at: g.location(in: view))
+        default: eraserRing.isHidden = true
+        }
+    }
+
     @objc private func eraseOwnInk(_ g: UILongPressGestureRecognizer) {
+        if tool == .eraser {
+            switch g.state {
+            case .began, .changed: showEraserRing(at: g.location(in: view))
+            default: eraserRing.isHidden = true
+            }
+        } else { eraserRing.isHidden = true }
         switch g.state {
         case .ended, .cancelled, .failed: pdfScroll?.isScrollEnabled = true; return
         case .began: if tool == .eraser { pdfScroll?.isScrollEnabled = false }
@@ -1397,7 +1443,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         guard tool == .eraser, let c = g.view as? PKCanvasView,
               let v = importedViews[ObjectIdentifier(c)], let page = canvasPage[ObjectIdentifier(c)] else { return }
         let p = g.location(in: v)
-        let reach = max(5, 11 / max(0.2, pdfView.scaleFactor))
+        let reach = eraserSize / 2
         func dist(_ a: CGPoint, _ b: CGPoint) -> CGFloat { // the point to the segment
             let dx = b.x - a.x, dy = b.y - a.y, l2 = dx * dx + dy * dy
             let t = l2 > 0 ? max(0, min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / l2)) : 0
