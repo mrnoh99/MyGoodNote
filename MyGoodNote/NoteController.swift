@@ -52,7 +52,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
     private let laser = LaserView()
     private let zoomButton = UIButton(configuration: .plain())
     /// the lasso works on the canvas: the pen strokes of the pages are taken into it then (the eraser takes the page's own strokes off by itself)
-    private var takesInkNow: Bool { writing && tool == .lasso }
+    private var takesInkNow: Bool { false } // the lasso does not take them: in the canvas they come out faint or not at all
     private var inking: Bool { tool == .pen || tool == .eraser || tool == .marker || tool == .lasso }
     private let textTap = UITapGestureRecognizer()
     var doc: PDFDocument
@@ -1363,20 +1363,75 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         return out
     }
 
+    /// the page's scroll view (the page must not move under the eraser)
+    private var pdfScroll: UIScrollView? {
+        var queue: [UIView] = [pdfView]
+        while !queue.isEmpty {
+            let v = queue.removeFirst()
+            if let s = v as? UIScrollView, s !== v.superview { return s }
+            queue.append(contentsOf: v.subviews)
+        }
+        return nil
+    }
+
+    /// the eraser over the page's own strokes: what it passes over goes, as in GoodNotes, the rest of a stroke stays (as strokes of its own)
     @objc private func eraseOwnInk(_ g: UILongPressGestureRecognizer) {
-        guard g.state == .began || g.state == .changed, tool == .eraser, let c = g.view as? PKCanvasView,
+        switch g.state {
+        case .ended, .cancelled, .failed: pdfScroll?.isScrollEnabled = true; return
+        case .began: pdfScroll?.isScrollEnabled = false
+        case .changed: break
+        default: return
+        }
+        guard tool == .eraser, let c = g.view as? PKCanvasView,
               let v = importedViews[ObjectIdentifier(c)], let page = canvasPage[ObjectIdentifier(c)] else { return }
         let p = g.location(in: v)
-        let reach = max(6, 14 / max(0.2, pdfView.scaleFactor))
-        var gone = Set<ObjectIdentifier>()
-        for s in v.strokes where !gone.contains(ObjectIdentifier(s.annotation)) {
-            let r = reach + s.width / 2
-            if s.points.contains(where: { hypot($0.x - p.x, $0.y - p.y) <= r }) { gone.insert(ObjectIdentifier(s.annotation)) }
+        let reach = max(5, 11 / max(0.2, pdfView.scaleFactor))
+        func dist(_ a: CGPoint, _ b: CGPoint) -> CGFloat { // the point to the segment
+            let dx = b.x - a.x, dy = b.y - a.y, l2 = dx * dx + dy * dy
+            let t = l2 > 0 ? max(0, min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / l2)) : 0
+            return hypot(p.x - (a.x + dx * t), p.y - (a.y + dy * t))
         }
-        guard !gone.isEmpty else { return }
-        for a in hiddenInk[ObjectIdentifier(page)] ?? [] where gone.contains(ObjectIdentifier(a)) { page.removeAnnotation(a) }
-        hiddenInk[ObjectIdentifier(page)]?.removeAll { gone.contains(ObjectIdentifier($0)) }
-        v.strokes = v.strokes.filter { !gone.contains(ObjectIdentifier($0.annotation)) }
+        var result: [ImportedInkView.Stroke] = []
+        var changed = false
+        let pageBox = box(page)
+        for s in v.strokes {
+            let r = reach + s.width / 2
+            var runs: [[CGPoint]] = []
+            var cur: [CGPoint] = []
+            var hit = false
+            for k in 1..<max(1, s.points.count) {
+                if dist(s.points[k - 1], s.points[k]) <= r {
+                    hit = true
+                    if cur.count >= 2 { runs.append(cur) }
+                    cur = []
+                } else {
+                    if cur.isEmpty { cur = [s.points[k - 1]] }
+                    cur.append(s.points[k])
+                }
+            }
+            if cur.count >= 2 { runs.append(cur) }
+            guard hit else { result.append(s); continue }
+            changed = true
+            page.removeAnnotation(s.annotation)
+            hiddenInk[ObjectIdentifier(page)]?.removeAll { $0 === s.annotation }
+            for pts in runs {
+                let a = PDFAnnotation(bounds: pageBox, forType: .ink, withProperties: nil)
+                let path = UIBezierPath()
+                path.move(to: CGPoint(x: pts[0].x, y: pageBox.height - pts[0].y))
+                for q in pts.dropFirst() { path.addLine(to: CGPoint(x: q.x, y: pageBox.height - q.y)) }
+                a.add(path)
+                a.color = s.marker ? s.color.withAlphaComponent(0.4) : s.color
+                let border = PDFBorder()
+                border.lineWidth = s.width
+                a.border = border
+                a.shouldDisplay = false
+                page.addAnnotation(a)
+                hiddenInk[ObjectIdentifier(page), default: []].append(a)
+                result.append(ImportedInkView.Stroke(points: pts, width: s.width, color: s.color, marker: s.marker, annotation: a))
+            }
+        }
+        guard changed else { return }
+        v.strokes = result
         markDirty(structural: false)
     }
 
