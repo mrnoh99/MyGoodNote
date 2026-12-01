@@ -644,7 +644,10 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         // the highlighter: a see-through pen (PencilKit's marker blends with what is under it, and on its own layer
         // over the page that came out a dark olive)
         case .marker: return PKInkingTool(.pen, color: markerColor.withAlphaComponent(0.4), width: markerWidth)
-        case .eraser: return PKEraserTool(.vector)
+        case .eraser:
+            // the eraser takes away what it passes over (GoodNotes' way); the vector eraser took a whole stroke
+            if #available(iOS 16.4, *) { return PKEraserTool(.bitmap, width: 22) }
+            return PKEraserTool(.bitmap)
         case .lasso: return PKLassoTool()
         case .select, .text, .laser: return PKInkingTool(.pen, color: penColor, width: penWidth * 1.6)
         }
@@ -654,8 +657,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         let t = currentPKTool()
         let ink = writing && inking
         for c in canvases.values { c.tool = t; c.isUserInteractionEnabled = ink; c.drawingPolicy = pencilOnly ? .pencilOnly : .anyInput }
-        let touches: [NSNumber] = pencilOnly ? [NSNumber(value: UITouch.TouchType.pencil.rawValue)] : [NSNumber(value: UITouch.TouchType.direct.rawValue), NSNumber(value: UITouch.TouchType.pencil.rawValue)]
-        for er in ownEraser.values { er.isEnabled = ink && tool == .eraser; er.allowedTouchTypes = touches }
+        for er in ownEraser.values { configureEraser(er) }
         if takesInkNow {
             for (id, c) in canvases {
                 guard let page = canvasPage[ObjectIdentifier(c)], !taken.contains(id) else { continue }
@@ -1245,6 +1247,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         er.allowableMovement = .greatestFiniteMagnitude
         er.cancelsTouchesInView = false
         er.delegate = self
+        configureEraser(er)
         c.addGestureRecognizer(er)
         ownEraser[ObjectIdentifier(c)] = er
         c.delegate = self
@@ -1363,6 +1366,15 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         return out
     }
 
+    /// the eraser over the page's own strokes listens only while the eraser is the tool, and only to the touches that write (the pencil; a finger too if it writes):
+    /// a finger that scrolls is left alone
+    private func configureEraser(_ er: UILongPressGestureRecognizer) {
+        er.isEnabled = writing && tool == .eraser
+        let pencil = NSNumber(value: UITouch.TouchType.pencil.rawValue), finger = NSNumber(value: UITouch.TouchType.direct.rawValue)
+        er.allowedTouchTypes = pencilOnly ? [pencil] : [finger, pencil]
+        if !er.isEnabled { pdfScroll?.isScrollEnabled = true }
+    }
+
     /// the page's scroll view (the page must not move under the eraser)
     private var pdfScroll: UIScrollView? {
         var queue: [UIView] = [pdfView]
@@ -1378,7 +1390,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
     @objc private func eraseOwnInk(_ g: UILongPressGestureRecognizer) {
         switch g.state {
         case .ended, .cancelled, .failed: pdfScroll?.isScrollEnabled = true; return
-        case .began: pdfScroll?.isScrollEnabled = false
+        case .began: if tool == .eraser { pdfScroll?.isScrollEnabled = false }
         case .changed: break
         default: return
         }
