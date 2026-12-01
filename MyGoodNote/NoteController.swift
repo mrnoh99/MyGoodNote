@@ -102,6 +102,11 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
     /// not while erasing (changing the annotations moved the page under the pen)
     private var ownInkModel: [ObjectIdentifier: [ImportedInkView.Stroke]] = [:]
     private var ownInkEdited = Set<ObjectIdentifier>()
+    /// the page's text boxes (FreeText annotations) drawn by the same view, in a real font (PDFKit draws them thin and soft); hidden in the page meanwhile
+    private var hiddenText: [ObjectIdentifier: [PDFAnnotation]] = [:]
+    private var ownTexts: [ObjectIdentifier: [ImportedInkView.TextItem]] = [:]
+    private var ownParsed = Set<ObjectIdentifier>()
+    private var textFont: UIFont { UIFont(name: "AppleSDGothicNeo-Medium", size: 16) ?? UIFont.systemFont(ofSize: 16, weight: .medium) }
     private var dirty = false
     /// a change the quick save cannot write (pages added, moved, turned or deleted, bookmarks, text marks, text boxes)
     private var structural = false
@@ -628,7 +633,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         guard let next = fresh, !next.isLocked, next.pageCount > 0 else { return }
         let pageIndex = pdfView.currentPage.map { doc.index(for: $0) } ?? 0
         let scale = pdfView.scaleFactor, auto = pdfView.autoScales
-        canvases.removeAll(); drawings.removeAll(); taken.removeAll(); inkChanged.removeAll(); canvasPage.removeAll(); settled.removeAll(); hiddenInk.removeAll(); importedViews.removeAll(); ownInkModel.removeAll(); ownInkEdited.removeAll()
+        canvases.removeAll(); drawings.removeAll(); taken.removeAll(); inkChanged.removeAll(); canvasPage.removeAll(); settled.removeAll(); hiddenInk.removeAll(); importedViews.removeAll(); ownInkModel.removeAll(); ownInkEdited.removeAll(); hiddenText.removeAll(); ownTexts.removeAll(); ownParsed.removeAll()
         structural = false
         doc = next
         pdfView.document = next
@@ -1042,12 +1047,32 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         guard let page = pdfView.page(for: at, nearest: true) else { return }
         let p = pdfView.convert(at, to: page)
         textPlace = (page, p)
+        parseOwn(page)
+        // a tap on a text box already there: take it off
+        if let hit = ownTexts[ObjectIdentifier(page)]?.last(where: { $0.annotation.bounds.contains(p) }) {
+            let d = UIAlertController(title: "글상자", message: hit.text, preferredStyle: .alert)
+            d.addAction(UIAlertAction(title: "취소", style: .cancel))
+            d.addAction(UIAlertAction(title: "지우기", style: .destructive) { [weak self] _ in
+                guard let self else { return }
+                let id = ObjectIdentifier(page)
+                page.removeAnnotation(hit.annotation)
+                self.hiddenText[id]?.removeAll { $0 === hit.annotation }
+                self.ownTexts[id]?.removeAll { $0.annotation === hit.annotation }
+                if let c = self.canvases[id] { self.refreshOwnView(c, page) }
+                self.markDirty()
+            })
+            present(d, animated: true)
+            return
+        }
+        holdPage() // the keyboard comes and goes: the page stays where it is
         let a = UIAlertController(title: "글상자", message: nil, preferredStyle: .alert)
         a.addTextField { $0.placeholder = "넣을 글" }
-        a.addAction(UIAlertAction(title: "취소", style: .cancel))
+        a.addAction(UIAlertAction(title: "취소", style: .cancel) { [weak self] _ in self?.releasePage(after: 0.9) })
         a.addAction(UIAlertAction(title: "넣기", style: .default) { [weak self, weak a] _ in
-            guard let self, let text = a?.textFields?.first?.text, !text.isEmpty else { return }
-            let font = UIFont.systemFont(ofSize: 14)
+            guard let self else { return }
+            defer { self.releasePage(after: 0.9) }
+            guard let text = a?.textFields?.first?.text, !text.isEmpty else { return }
+            let font = self.textFont
             let size = (text as NSString).boundingRect(with: CGSize(width: 320, height: 2000), options: [.usesLineFragmentOrigin], attributes: [.font: font], context: nil).size
             let note = PDFAnnotation(bounds: CGRect(x: p.x, y: p.y - size.height - 6, width: size.width + 12, height: size.height + 8), forType: .freeText, withProperties: nil)
             note.contents = text
@@ -1055,6 +1080,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
             note.fontColor = self.penColor
             note.color = .clear
             page.addAnnotation(note)
+            self.adoptText(note, on: page)
             self.markDirty()
         })
         present(a, animated: true)
@@ -1223,7 +1249,8 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         }
         guard let place = target else { return }
         let page = place.0, p = place.1
-        let font = UIFont.systemFont(ofSize: 14)
+        let font = textFont
+        parseOwn(page)
         let size = (text as NSString).boundingRect(with: CGSize(width: 320, height: 4000), options: [.usesLineFragmentOrigin], attributes: [.font: font], context: nil).size
         let note = PDFAnnotation(bounds: CGRect(x: p.x, y: p.y - size.height - 6, width: size.width + 12, height: size.height + 8), forType: .freeText, withProperties: nil)
         note.contents = text
@@ -1231,6 +1258,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         note.fontColor = penColor
         note.color = .clear
         page.addAnnotation(note)
+        adoptText(note, on: page)
         // the next one goes under it
         textPlace = (page, CGPoint(x: p.x, y: p.y - size.height - 14))
         markDirty()
@@ -1404,9 +1432,9 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         }
     }
 
-    private func releasePage() {
+    private func releasePage(after delay: TimeInterval = 0.35) {
         let token = holdToken
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, self.holdToken == token else { return }
             self.holdObserver = nil
             self.heldOffset = nil
@@ -1492,25 +1520,58 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
     /// a page's own pen strokes drawn crisply by a view of their own (PencilKit draws some of them faint, PDFKit's own drawing of them is soft):
     /// the annotations stay in the page, hidden, so that a save writes them back
     private func showOwnInk(on c: PKCanvasView, page: PDFPage) {
+        parseOwn(page)
+        refreshOwnView(c, page)
+    }
+
+    /// the page's own strokes and text boxes read once from its annotations; the annotations are hidden (they stay in the page so that a save writes them back)
+    private func parseOwn(_ page: PDFPage) {
         let id = ObjectIdentifier(page)
-        let strokes: [ImportedInkView.Stroke]
-        if let m = ownInkModel[id] {
-            strokes = m
-        } else {
-            let items = inkItems(of: page)
-            guard !items.isEmpty else { return }
+        guard !ownParsed.contains(id) else { return }
+        ownParsed.insert(id)
+        let items = inkItems(of: page)
+        if !items.isEmpty {
             for it in items { it.annotation.shouldDisplay = false }
             var seen = Set<ObjectIdentifier>()
             hiddenInk[id] = items.map { $0.annotation }.filter { seen.insert(ObjectIdentifier($0)).inserted }
-            strokes = items.map { ImportedInkView.Stroke(points: $0.points, width: $0.width, color: $0.color, marker: $0.marker) }
-            ownInkModel[id] = strokes
+            ownInkModel[id] = items.map { ImportedInkView.Stroke(points: $0.points, width: $0.width, color: $0.color, marker: $0.marker) }
         }
-        guard !strokes.isEmpty else { return }
+        let b = box(page)
+        var texts: [ImportedInkView.TextItem] = []
+        for a in page.annotations where (a.type ?? "").lowercased().contains("freetext") {
+            guard let text = a.contents, !text.isEmpty else { continue }
+            let r = a.bounds
+            texts.append(ImportedInkView.TextItem(rect: CGRect(x: r.minX - b.minX, y: b.maxY - r.maxY, width: r.width, height: r.height), text: text,
+                                                  font: a.font ?? UIFont.systemFont(ofSize: 14), color: a.fontColor ?? .black, alignment: a.alignment, annotation: a))
+            a.shouldDisplay = false
+        }
+        if !texts.isEmpty { ownTexts[id] = texts; hiddenText[id] = texts.map { $0.annotation } }
+    }
+
+    /// the view that draws the page's own strokes and text boxes brought up to date (made if there is something to draw)
+    private func refreshOwnView(_ c: PKCanvasView, _ page: PDFPage) {
+        let id = ObjectIdentifier(page)
+        let strokes = ownInkModel[id] ?? [], texts = ownTexts[id] ?? []
+        if let v = importedViews[ObjectIdentifier(c)] { v.strokes = strokes; v.texts = texts; return }
+        guard !strokes.isEmpty || !texts.isEmpty else { return }
         let v = ImportedInkView(frame: CGRect(origin: .zero, size: box(page).size))
         v.strokes = strokes
+        v.texts = texts
         c.insertSubview(v, at: 0)
         importedViews[ObjectIdentifier(c)] = v
-        status.text = "이 쪽 필기 \(strokes.count)획을 그대로 표시"
+        status.text = "이 쪽 필기 \(strokes.count)획, 글상자 \(texts.count)개를 그대로 표시"
+    }
+
+    /// a text box just added to a page: drawn by the page's own view from now on
+    private func adoptText(_ note: PDFAnnotation, on page: PDFPage) {
+        let id = ObjectIdentifier(page)
+        let b = box(page), r = note.bounds
+        note.shouldDisplay = false
+        ownTexts[id, default: []].append(ImportedInkView.TextItem(rect: CGRect(x: r.minX - b.minX, y: b.maxY - r.maxY, width: r.width, height: r.height),
+                                                                  text: note.contents ?? "", font: note.font ?? textFont, color: note.fontColor ?? .black,
+                                                                  alignment: note.alignment, annotation: note))
+        hiddenText[id, default: []].append(note)
+        if let c = canvases[id] { refreshOwnView(c, page) }
     }
 
     /// a page's pen strokes (Ink annotations) taken into its canvas: drawn by PencilKit, erasable and movable; they go
@@ -1602,8 +1663,10 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
             }
             ownInkEdited.removeAll()
             for list in hiddenInk.values { for a in list { a.shouldDisplay = true } } // the file keeps them visible
+            for list in hiddenText.values { for a in list { a.shouldDisplay = true } }
             var ok = doc.write(to: aside)
             for list in hiddenInk.values { for a in list { a.shouldDisplay = false } }
+            for list in hiddenText.values { for a in list { a.shouldDisplay = false } }
             let tw = CACurrentMediaTime()
             if ok {
                 do { try AEPdfNative.replace(aside, url, coordinated: coordinated) } catch {
@@ -1773,6 +1836,8 @@ extension NoteController {
 final class ImportedInkView: UIView {
     struct Stroke { let points: [CGPoint]; let width: CGFloat; let color: UIColor; let marker: Bool }
     var strokes: [Stroke] = [] { didSet { setNeedsDisplay() } }
+    struct TextItem { let rect: CGRect; let text: String; let font: UIFont; let color: UIColor; let alignment: NSTextAlignment; let annotation: PDFAnnotation }
+    var texts: [TextItem] = [] { didSet { setNeedsDisplay() } }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -1794,6 +1859,11 @@ final class ImportedInkView: UIView {
             ctx.move(to: s.points[0])
             for q in s.points.dropFirst() { ctx.addLine(to: q) }
             ctx.strokePath()
+        }
+        for t in texts {
+            let para = NSMutableParagraphStyle()
+            para.alignment = t.alignment
+            (t.text as NSString).draw(in: t.rect.insetBy(dx: 2, dy: 2), withAttributes: [.font: t.font, .foregroundColor: t.color, .paragraphStyle: para])
         }
     }
 }
