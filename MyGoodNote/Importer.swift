@@ -422,7 +422,10 @@ final class ImportModel: ObservableObject {
     }
 }
 
-/// 처음 실행할 때(그리고 신규… 메뉴에서) 나오는 가져오기 화면
+/// 가져오기 화면이 열리면서 바로 띄울 선택창
+enum ImportStart { case none, folder, files }
+
+/// 가져오기 화면: 처음 실행할 때, 그리고 문서 화면의 가져오기 메뉴에서 언제든 열 수 있습니다
 struct ImportSheet: View {
     @EnvironmentObject var library: Library
     @Environment(\.dismiss) var dismiss
@@ -431,6 +434,7 @@ struct ImportSheet: View {
     @State private var pickingFiles = false
     @State private var showHelp = false
     let firstRun: Bool
+    var start: ImportStart = .none
 
     var body: some View {
         NavigationStack {
@@ -492,6 +496,13 @@ struct ImportSheet: View {
             }
         }
         .interactiveDismissDisabled(model.running)
+        .onAppear {
+            // 메뉴에서 "폴더 가져오기"를 골랐으면 화면이 뜬 뒤 바로 폴더 선택창을 띄웁니다
+            guard start != .none else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                if start == .folder { pickingFolder = true } else { pickingFiles = true }
+            }
+        }
     }
 
     private var help: some View {

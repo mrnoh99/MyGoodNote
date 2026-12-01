@@ -29,6 +29,10 @@ final class LibraryUI: ObservableObject {
     @Published var showEditor = false
     @Published var showImport = false
     @Published var firstRun = false
+    /// 가져오기 화면이 열리자마자 무엇을 고르게 할지
+    @Published var importStart: ImportStart = .none
+
+    func openImport(_ start: ImportStart) { firstRun = false; importStart = start; showImport = true }
     @Published var renaming: NoteItem?
     @Published var newName = ""
     @Published var moving: NoteItem?
@@ -98,11 +102,11 @@ struct RootView: View {
         .alert(ui.message ?? "", isPresented: Binding(get: { ui.message != nil }, set: { if !$0 { ui.message = nil } })) { Button("확인") {} }
         .sheet(item: $ui.moving) { n in MoveSheet(item: n) }
         .sheet(isPresented: $ui.showImport, onDismiss: { UserDefaults.standard.set(true, forKey: "setupDone"); ui.firstRun = false; library.reload() }) {
-            ImportSheet(firstRun: ui.firstRun)
+            ImportSheet(firstRun: ui.firstRun, start: ui.importStart)
         }
         .onAppear {
             library.connectICloud()
-            if !UserDefaults.standard.bool(forKey: "setupDone") { ui.firstRun = true; ui.showImport = true }
+            if !UserDefaults.standard.bool(forKey: "setupDone") { ui.firstRun = true; ui.importStart = .none; ui.showImport = true }
         }
         .fullScreenCover(isPresented: $ui.showEditor, onDismiss: { library.reload() }) {
             if let item = ui.active {
@@ -271,7 +275,13 @@ struct DocumentsTab: View {
                     ScreenTitle(text: path.last?.lastPathComponent ?? "문서")
                     Spacer()
                     TopPill {
-                        Button { picking = true } label: { Image(systemName: "square.and.arrow.down") }
+                        Menu {
+                            Button { ui.openImport(.folder) } label: { Label("폴더 가져오기 (PDF · GoodNotes 문서)", systemImage: "folder.badge.plus") }
+                            Button { ui.openImport(.files) } label: { Label("파일 가져오기 (PDF · 압축 파일)", systemImage: "doc.zipper") }
+                            Button { ui.openImport(.none) } label: { Label("GoodNotes 가져오기 안내", systemImage: "questionmark.circle") }
+                            Divider()
+                            Button { picking = true } label: { Label("PDF 한 개를 이 폴더로", systemImage: "doc.badge.plus") }
+                        } label: { Image(systemName: "square.and.arrow.down") }
                         Button { folderName = ""; naming = true } label: { Image(systemName: "folder.badge.plus") }
                     }
                 }
@@ -318,8 +328,9 @@ struct DocumentsTab: View {
     private var newRow: some View {
         Menu {
             Button { creating = true } label: { Label("노트", systemImage: "square.and.pencil") }
-            Button { picking = true } label: { Label("PDF 가져오기", systemImage: "doc.badge.plus") }
-            Button { ui.firstRun = false; ui.showImport = true } label: { Label("GoodNotes에서 가져오기", systemImage: "square.and.arrow.down.on.square") }
+            Button { ui.openImport(.folder) } label: { Label("폴더 가져오기", systemImage: "square.and.arrow.down.on.square") }
+            Button { ui.openImport(.files) } label: { Label("파일 가져오기 (PDF · zip)", systemImage: "doc.zipper") }
+            Button { picking = true } label: { Label("PDF 한 개 가져오기", systemImage: "doc.badge.plus") }
             Button { folderName = ""; naming = true } label: { Label("폴더", systemImage: "folder.badge.plus") }
         } label: {
             HStack(spacing: 16) {
