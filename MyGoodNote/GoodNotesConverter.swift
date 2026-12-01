@@ -262,6 +262,8 @@ enum GoodNotesConverter {
         var points: [CGPoint]   // GoodNotes 좌표 (너비 768, 위에서 아래로)
         var width: CGFloat
         var color: UIColor
+        /// 굵기가 이미 PDF 단위(포인트)임: GoodNotes 5 이상의 펜 획은 굵기 값이 그대로 PDF의 선 굵기 (내보낸 PDF와 맞춰 확인함)
+        var pdfUnits = false
     }
 
     /// 한 쪽의 필기: 획들과 글상자들
@@ -628,7 +630,7 @@ enum GoodNotesConverter {
             a.add(path)
             a.color = st.color
             let border = PDFBorder()
-            border.lineWidth = max(0.5, st.width * s)
+            border.lineWidth = max(0.5, st.pdfUnits ? st.width : st.width * s)
             a.border = border
             page.addAnnotation(a)
             n += 1

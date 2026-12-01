@@ -225,7 +225,7 @@ extension GoodNotesConverter {
                 let color = UIColor(red: c[1] ?? 0, green: c[2] ?? 0, blue: c[3] ?? 0, alpha: c[4] ?? 1)
                 var points = shape.points
                 if points.count == 1 { points.append(CGPoint(x: points[0].x + 0.1, y: points[0].y)) }
-                out.append(Stroke(points: points, width: max(0.5, shape.width), color: color))
+                out.append(Stroke(points: points, width: max(0.5, shape.width), color: color, pdfUnits: isPenFormat(dec)))
             } else if nums.isSubset(of: [1, 2, 3, 4, 8, 9, 14, 16]) && nums != [1] {
                 continue // 획 앞에 붙는 머리(식별 번호·버전)
             } else if nums == [1], let body = fs.first(where: { $0.number == 1 && $0.wire == 2 }), let el = PB.fields(body.bytes) {
@@ -265,6 +265,14 @@ extension GoodNotesConverter {
         }
         if sig.hasPrefix("vuA(v)A(S(uu))A(S(uuuu))") { return quadStroke(d, from: e + 1) }
         return nil
+    }
+
+    /// 획 데이터가 펜 서식("vA(v)A(u)A(u)…")인지
+    static func isPenFormat(_ d: [UInt8]) -> Bool {
+        guard d.count > 12, d[0] == 0x74, d[1] == 0x70, d[2] == 0x6c, d[3] == 0 else { return false }
+        var e = 8
+        while e < d.count, d[e] != 0 { e += 1 }
+        return String(decoding: d[8..<e], as: UTF8.self).hasPrefix("vA(v)A(u)A(u)")
     }
 
     /// 양쪽 윤곽선의 점이 하나도 없으면(지워진 획) true
