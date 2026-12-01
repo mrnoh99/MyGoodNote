@@ -71,8 +71,10 @@ enum GoodNotesConverter {
         // 원본 PDF들
         let names = ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? []).sorted()
         var byName: [String: PDFDocument] = [:]
+        var urlOfDoc: [ObjectIdentifier: URL] = [:]
         for n in names where n.hasSuffix(".gn_pdf") || n.lowercased().hasSuffix(".pdf") {
-            if let d = PDFDocument(url: dir.appendingPathComponent(n)) { byName[n] = d }
+            let u = dir.appendingPathComponent(n)
+            if let d = PDFDocument(url: u) { byName[n] = d; urlOfDoc[ObjectIdentifier(d)] = u }
         }
         // file_id → PDF
         var byID: [Int: PDFDocument] = [:]
@@ -102,45 +104,109 @@ enum GoodNotesConverter {
         }
         guard !order.isEmpty else { r.notes.append("쪽 정보가 비어 있습니다."); return r }
 
-        let doc = PDFDocument()
-        var lastBox = CGRect(x: 0, y: 0, width: 595, height: 842)
         var unsupported: [String: Int] = [:]
         var inkFailed = 0
-        for (idx, entry) in order.enumerated() {
-            let pid = entry.id, tid = entry.template
-            if shouldStop() { r.notes.append("사용자가 이 문서를 건너뛰었습니다 (\(idx)/\(order.count)쪽까지 진행)"); return r }
-            if idx % 20 == 0 { stepHandler("쪽 \(idx + 1) / \(order.count)") }
-            let page: PDFPage
-            if let e = tpl[tid], let pn = e.page, pn >= 1, let src = source(e.file), let sp = src.page(at: pn - 1), let copy = sp.copy() as? PDFPage {
-                lastBox = sp.bounds(for: .mediaBox)
-                page = copy
-            } else {
-                let blank = PDFPage()
-                blank.setBounds(lastBox, for: .mediaBox)
-                page = blank
-                r.blanks += 1
+
+        // 끝맺음: 한 줄 요약과 읽지 못한 것들을 알림
+        func finish(pages: Int, how: String) -> Result {
+            r.pdf = out
+            r.pages = pages
+            r.notes.append("\(pages)쪽 PDF로 변환" + how + ", 필기 \(r.strokes)획")
+            if inkFailed > 0 { r.notes.append("필기를 읽지 못한 쪽 \(inkFailed)개") }
+            if !unsupported.isEmpty {
+                r.notes.append("옮기지 못한 필기 요소: " + unsupported.sorted { $0.value > $1.value }.map { "\($0.key) \($0.value)개" }.joined(separator: ", "))
             }
-            doc.insert(page, at: doc.pageCount)
-            // 그 쪽의 필기
-            let inkFile = dir.appendingPathComponent("\(pid).annotation")
-            if fm.fileExists(atPath: inkFile.path) {
-                if let strokes = readStrokes(inkFile, unsupported: &unsupported, dumps: &r.dumps) {
-                    r.strokes += addInk(strokes, to: page)
-                } else { inkFailed += 1 }
+            let extra = names.filter { !isKnown($0) }
+            if !extra.isEmpty { r.notes.append("읽지 못한 파일 \(extra.count)개: " + extra.prefix(4).joined(separator: ", ")) }
+            return r
+        }
+
+        // 쪽 구성이 원본 PDF 하나와 같은지(쪽 순서와 개수가 그대로): 그러면 쪽을 복사해 새로 쓰지 않고 원본을 그대로 씁니다.
+        // (쪽 하나씩 복사해 다시 쓰면 큰 책은 저장이 끝나지 않을 만큼 오래 걸립니다)
+        var same: PDFDocument?
+        if let first = order.first, let e0 = tpl[first.template], let s0 = source(e0.file), s0.pageCount == order.count {
+            var ok = true
+            for (i, entry) in order.enumerated() {
+                guard let e = tpl[entry.template], e.page == i + 1, let src = source(e.file), src === s0 else { ok = false; break }
+            }
+            if ok { same = s0 }
+        }
+
+        let doc: PDFDocument
+        if let src = same {
+            stepHandler("필기 읽는 중")
+            var perPage: [(index: Int, strokes: [Stroke])] = []
+            for (idx, entry) in order.enumerated() {
+                if shouldStop() { r.notes.append("사용자가 이 문서를 건너뛰었습니다 (\(idx)/\(order.count)쪽까지 진행)"); return r }
+                let inkFile = dir.appendingPathComponent("\(entry.id).annotation")
+                guard fm.fileExists(atPath: inkFile.path) else { continue }
+                if let strokes = readStrokes(inkFile, unsupported: &unsupported, dumps: &r.dumps) { perPage.append((idx, strokes)) } else { inkFailed += 1 }
+            }
+            if perPage.reduce(0, { $0 + $1.strokes.count }) == 0, let url = urlOfDoc[ObjectIdentifier(src)] {
+                // 필기가 없음: 원본 파일을 그대로 복사 (즉시 끝남, 내용도 그대로)
+                stepHandler("원본 PDF 복사 중 (\(src.pageCount)쪽)")
+                try? fm.removeItem(at: out)
+                do { try fm.copyItem(at: url, to: out) } catch {
+                    r.notes.append("원본 PDF를 복사하지 못했습니다: \(error.localizedDescription)")
+                    return r
+                }
+                return finish(pages: src.pageCount, how: " (원본 그대로)")
+            }
+            // 필기가 있음: 원본 쪽에 바로 필기를 얹어 저장 (쪽을 복사하지 않음)
+            for (idx, strokes) in perPage {
+                if let p = src.page(at: idx) { r.strokes += addInk(strokes, to: p) }
+            }
+            doc = src
+        } else {
+            doc = PDFDocument()
+            var lastBox = CGRect(x: 0, y: 0, width: 595, height: 842)
+            for (idx, entry) in order.enumerated() {
+                let pid = entry.id, tid = entry.template
+                if shouldStop() { r.notes.append("사용자가 이 문서를 건너뛰었습니다 (\(idx)/\(order.count)쪽까지 진행)"); return r }
+                if idx % 20 == 0 { stepHandler("쪽 \(idx + 1) / \(order.count)") }
+                let page: PDFPage
+                if let e = tpl[tid], let pn = e.page, pn >= 1, let src = source(e.file), let sp = src.page(at: pn - 1), let copy = sp.copy() as? PDFPage {
+                    lastBox = sp.bounds(for: .mediaBox)
+                    page = copy
+                } else {
+                    let blank = PDFPage()
+                    blank.setBounds(lastBox, for: .mediaBox)
+                    page = blank
+                    r.blanks += 1
+                }
+                doc.insert(page, at: doc.pageCount)
+                let inkFile = dir.appendingPathComponent("\(pid).annotation")
+                if fm.fileExists(atPath: inkFile.path) {
+                    if let strokes = readStrokes(inkFile, unsupported: &unsupported, dumps: &r.dumps) {
+                        r.strokes += addInk(strokes, to: page)
+                    } else { inkFailed += 1 }
+                }
             }
         }
         stepHandler("PDF 저장 중 (\(doc.pageCount)쪽, 필기 \(r.strokes)획)")
-        guard doc.write(to: out) else { r.notes.append("PDF를 저장하지 못했습니다."); return r }
-        r.pdf = out
-        r.pages = doc.pageCount
-        r.notes.append("\(r.pages)쪽 PDF로 변환" + (r.blanks > 0 ? " (빈 쪽 \(r.blanks)개 포함)" : "") + ", 필기 \(r.strokes)획")
-        if inkFailed > 0 { r.notes.append("필기를 읽지 못한 쪽 \(inkFailed)개") }
-        if !unsupported.isEmpty {
-            r.notes.append("옮기지 못한 필기 요소: " + unsupported.sorted { $0.value > $1.value }.map { "\($0.key) \($0.value)개" }.joined(separator: ", "))
+        guard let wrote = interruptibleWrite(doc, to: out) else {
+            r.notes.append("사용자가 저장 단계에서 이 문서를 건너뛰었습니다 (\(doc.pageCount)쪽)")
+            return r
         }
-        let extra = names.filter { !isKnown($0) }
-        if !extra.isEmpty { r.notes.append("읽지 못한 파일 \(extra.count)개: " + extra.prefix(4).joined(separator: ", ")) }
-        return r
+        guard wrote else { r.notes.append("PDF를 저장하지 못했습니다."); return r }
+        return finish(pages: doc.pageCount, how: r.blanks > 0 ? " (빈 쪽 \(r.blanks)개 포함)" : "")
+    }
+
+    private final class WriteResult { var ok = false }
+
+    /// PDFKit의 저장은 큰 문서에서 오래 걸리고 중간에 끊을 수 없어, 다른 줄기에서 하고 "건너뛰기"를 0.5초마다 확인합니다.
+    /// 건너뛰면 nil (저장하던 줄기는 알아서 끝나도록 둡니다)
+    private static func interruptibleWrite(_ doc: PDFDocument, to url: URL) -> Bool? {
+        let sem = DispatchSemaphore(value: 0)
+        let box = WriteResult()
+        DispatchQueue.global(qos: .userInitiated).async {
+            box.ok = doc.write(to: url)
+            sem.signal()
+        }
+        while sem.wait(timeout: .now() + 0.5) == .timedOut {
+            if shouldStop() { return nil }
+        }
+        return box.ok
     }
 
     // MARK: 필기 읽기
