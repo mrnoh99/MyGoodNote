@@ -626,6 +626,7 @@ enum GoodNotesConverter {
             a.contents = t.text
             a.font = font
             a.fontColor = t.color
+            a.userName = TextTag.encode(color: t.color, size: size, bold: false, alignment: t.alignment == "center" ? .center : (t.alignment == "right" ? .right : .left))
             a.color = .clear
             switch t.alignment { case "center": a.alignment = .center; case "right": a.alignment = .right; default: a.alignment = .left }
             let border = PDFBorder()

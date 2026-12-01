@@ -109,6 +109,8 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
     private var hiddenText: [ObjectIdentifier: [PDFAnnotation]] = [:]
     private var ownTexts: [ObjectIdentifier: [ImportedInkView.TextItem]] = [:]
     private var ownParsed = Set<ObjectIdentifier>()
+    /// text boxes erased: taken off the page's annotations at the next save (not while erasing: that moved the page)
+    private var deletedTexts: [ObjectIdentifier: [PDFAnnotation]] = [:]
     private var textFont: UIFont { textFont(size: 16, bold: false) }
     private func textFont(size: CGFloat, bold: Bool) -> UIFont {
         UIFont(name: bold ? "AppleSDGothicNeo-Bold" : "AppleSDGothicNeo-Medium", size: size) ?? UIFont.systemFont(ofSize: size, weight: bold ? .bold : .medium)
@@ -658,7 +660,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         guard let next = fresh, !next.isLocked, next.pageCount > 0 else { return }
         let pageIndex = pdfView.currentPage.map { doc.index(for: $0) } ?? 0
         let scale = pdfView.scaleFactor, auto = pdfView.autoScales
-        canvases.removeAll(); drawings.removeAll(); taken.removeAll(); inkChanged.removeAll(); canvasPage.removeAll(); settled.removeAll(); hiddenInk.removeAll(); importedViews.removeAll(); ownInkModel.removeAll(); ownInkEdited.removeAll(); hiddenText.removeAll(); ownTexts.removeAll(); ownParsed.removeAll()
+        canvases.removeAll(); drawings.removeAll(); taken.removeAll(); inkChanged.removeAll(); canvasPage.removeAll(); settled.removeAll(); hiddenInk.removeAll(); importedViews.removeAll(); ownInkModel.removeAll(); ownInkEdited.removeAll(); hiddenText.removeAll(); ownTexts.removeAll(); ownParsed.removeAll(); deletedTexts.removeAll()
         structural = false
         doc = next
         pdfView.document = next
@@ -1164,6 +1166,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
             note.contents = text
             note.font = font
             note.fontColor = self.penColor
+            note.userName = TextTag.encode(color: self.penColor, size: font.pointSize, bold: false, alignment: .left)
             note.color = .clear
             page.addAnnotation(note)
             self.adoptText(note, on: page)
@@ -1417,6 +1420,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         note.contents = text
         note.font = font
         note.fontColor = penColor
+        note.userName = TextTag.encode(color: penColor, size: font.pointSize, bold: false, alignment: .left)
         note.color = .clear
         page.addAnnotation(note)
         adoptText(note, on: page)
@@ -1664,8 +1668,16 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
             changed = true
             for pts in runs { result.append(ImportedInkView.Stroke(points: pts, width: s.width, color: s.color, marker: s.marker)) }
         }
-        guard changed else { return }
         let id = ObjectIdentifier(page)
+        // a text box the eraser touches goes whole
+        let killed = (ownTexts[id] ?? []).filter { $0.rect.insetBy(dx: -reach, dy: -reach).contains(p) }
+        if !killed.isEmpty {
+            ownTexts[id]?.removeAll { t in killed.contains { $0.annotation === t.annotation } }
+            deletedTexts[id, default: []].append(contentsOf: killed.map { $0.annotation })
+            v.texts = ownTexts[id] ?? []
+            markDirty(structural: false)
+        }
+        guard changed else { return }
         v.strokes = result
         ownInkModel[id] = result
         ownInkEdited.insert(id)
@@ -1733,6 +1745,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         a.font = font
         a.fontColor = f.color
         a.alignment = f.alignment
+        a.userName = TextTag.encode(color: f.color, size: f.size, bold: f.bold, alignment: f.alignment)
         a.bounds = CGRect(x: a.bounds.minX, y: top - h, width: width, height: h)
         let r = a.bounds
         let new = ImportedInkView.TextItem(rect: CGRect(x: r.minX - b.minX, y: b.maxY - r.maxY, width: r.width, height: r.height), text: f.text, font: font,
@@ -1798,8 +1811,11 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         for a in page.annotations where (a.type ?? "").lowercased().contains("freetext") {
             guard let text = a.contents, !text.isEmpty else { continue }
             let r = a.bounds
+            // what PDFKit gives back of the font and color after a save is not what was set: the format is also kept in the annotation's name
+            let tag = TextTag.decode(a.userName)
             texts.append(ImportedInkView.TextItem(rect: CGRect(x: r.minX - b.minX, y: b.maxY - r.maxY, width: r.width, height: r.height), text: text,
-                                                  font: a.font ?? UIFont.systemFont(ofSize: 14), color: a.fontColor ?? .black, alignment: a.alignment, annotation: a))
+                                                  font: tag.map { textFont(size: $0.size, bold: $0.bold) } ?? a.font ?? UIFont.systemFont(ofSize: 14),
+                                                  color: tag?.color ?? a.fontColor ?? .black, alignment: tag?.alignment ?? a.alignment, annotation: a))
             a.shouldDisplay = false
         }
         if !texts.isEmpty { ownTexts[id] = texts; hiddenText[id] = texts.map { $0.annotation } }
@@ -1911,6 +1927,8 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
             for n in 0..<doc.pageCount {
                 guard let page = doc.page(at: n) else { continue }
                 let id = ObjectIdentifier(page)
+                for a in deletedTexts[id] ?? [] { page.removeAnnotation(a); hiddenText[id]?.removeAll { $0 === a } }
+                deletedTexts[id] = nil
                 guard ownInkEdited.contains(id), let model = ownInkModel[id] else { continue }
                 for a in hiddenInk[id] ?? [] { page.removeAnnotation(a) }
                 var list: [PDFAnnotation] = []
@@ -2218,4 +2236,34 @@ final class TextFormatController: UIViewController, UITextViewDelegate {
     }
 
     func textViewDidChange(_ tv: UITextView) { format.text = tv.text; onChange(format) }
+}
+
+
+/// a text box's format kept in the annotation's name: PDFKit gives back a black default font after a save
+enum TextTag {
+    static func encode(color: UIColor, size: CGFloat, bold: Bool, alignment: NSTextAlignment) -> String {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        color.getRed(&r, green: &g, blue: &b, alpha: &a)
+        return String(format: "MGN|c=%.4f,%.4f,%.4f,%.4f|s=%.1f|b=%d|a=%d", r, g, b, a, size, bold ? 1 : 0, alignment.rawValue)
+    }
+
+    static func decode(_ s: String?) -> (color: UIColor, size: CGFloat, bold: Bool, alignment: NSTextAlignment)? {
+        guard let s, s.hasPrefix("MGN|") else { return nil }
+        var color: UIColor?, size: CGFloat = 16, bold = false, align = NSTextAlignment.left
+        for part in s.split(separator: "|").dropFirst() {
+            let kv = part.split(separator: "=", maxSplits: 1)
+            guard kv.count == 2 else { continue }
+            switch kv[0] {
+            case "c":
+                let v = kv[1].split(separator: ",").compactMap { Double($0) }
+                if v.count == 4 { color = UIColor(red: v[0], green: v[1], blue: v[2], alpha: v[3]) }
+            case "s": size = CGFloat(Double(kv[1]) ?? 16)
+            case "b": bold = kv[1] == "1"
+            case "a": align = NSTextAlignment(rawValue: Int(kv[1]) ?? 0) ?? .left
+            default: break
+            }
+        }
+        guard let color else { return nil }
+        return (color, size, bold, align)
+    }
 }
