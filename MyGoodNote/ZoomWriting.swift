@@ -122,6 +122,19 @@ final class ZoomWritingView: UIView, PKCanvasViewDelegate {
         refresh()
     }
 
+    /// the frame on the page dragged by hand: what was written goes first
+    func beginManualAdjust() { settle() }
+
+    /// the frame's width changed by hand (its height follows the strip's shape); the frame stays inside the page
+    func resizeFrame(width: CGFloat) {
+        let b = pageBox()
+        var w = zoomRect
+        w.size.width = max(80, min(width, max(80, b.width - w.origin.x)))
+        zoomRect = w
+        fitWindow()
+        move(to: zoomRect)
+    }
+
     private func shift(dx: CGFloat) { settle(); var w = zoomRect; w.origin.x += dx; margin += dx; move(to: w) }
     private func stepForward() { settle(); var w = zoomRect; w.origin.x += w.width * 0.8; move(to: w) }
     private func stepBack() { settle(); var w = zoomRect; w.origin.x -= w.width * 0.8; move(to: w) }

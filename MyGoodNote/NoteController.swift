@@ -51,6 +51,8 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
     private lazy var pdfTop: NSLayoutConstraint = pdfView.topAnchor.constraint(equalTo: top.bottomAnchor)
     private var zoomPage: PDFPage?
     private let zoomFrame = UIView()
+    private let zoomHandle = UIImageView()
+    private var zoomRectStart = CGRect.zero
     private let laser = LaserView()
     private let zoomButton = UIButton(configuration: .plain())
     /// the lasso works on the canvas: the pen strokes of the pages are taken into it then (the eraser takes the page's own strokes off by itself)
@@ -200,7 +202,18 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         zoomFrame.layer.borderColor = UIColor.systemBlue.cgColor
         zoomFrame.layer.borderWidth = 2
         zoomFrame.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.08)
-        zoomFrame.isUserInteractionEnabled = false
+        // the blue frame on the page: dragged to move it, the handle at its lower right dragged to make it bigger or smaller
+        zoomFrame.isUserInteractionEnabled = true
+        let drag = UIPanGestureRecognizer(target: self, action: #selector(zoomFrameDragged(_:)))
+        zoomFrame.addGestureRecognizer(drag)
+        zoomHandle.image = UIImage(systemName: "arrow.up.left.and.arrow.down.right", withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .bold))
+        zoomHandle.tintColor = .white
+        zoomHandle.backgroundColor = UIColor.systemBlue
+        zoomHandle.contentMode = .center
+        zoomHandle.layer.cornerRadius = 6
+        zoomHandle.isUserInteractionEnabled = true
+        zoomHandle.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(zoomFrameResized(_:))))
+        zoomFrame.addSubview(zoomHandle)
         buildTabs()
         pageChanged()
         applyTool()
@@ -741,8 +754,11 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         z.commit = { [weak self] strokes in if let self, let p = self.zoomPage { self.appendStrokes(strokes, to: p) } }
         z.windowChanged = { [weak self] r in
             guard let self, let p = self.zoomPage else { return }
-            self.zoomFrame.removeFromSuperview()
-            if let c = self.canvases[ObjectIdentifier(p)] { c.addSubview(self.zoomFrame); self.zoomFrame.frame = r }
+            if let c = self.canvases[ObjectIdentifier(p)] {
+                if self.zoomFrame.superview !== c { self.zoomFrame.removeFromSuperview(); c.addSubview(self.zoomFrame) }
+                self.zoomFrame.frame = r
+                self.placeZoomHandle()
+            } else { self.zoomFrame.removeFromSuperview() }
         }
         z.onClose = { [weak self] in self?.closeZoom() }
         view.addSubview(z)
@@ -786,6 +802,35 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         pdfBottom.isActive = true
         z.setDockedOnTop(onTop)
         view.layoutIfNeeded()
+    }
+
+    /// the handle stays the same size on the screen whatever the page's zoom
+    private func placeZoomHandle() {
+        let side = 34 / max(0.2, pdfView.scaleFactor)
+        zoomHandle.bounds = CGRect(x: 0, y: 0, width: side, height: side)
+        zoomHandle.layer.cornerRadius = side / 6
+        zoomHandle.center = CGPoint(x: zoomFrame.bounds.maxX - side / 2, y: zoomFrame.bounds.maxY - side / 2)
+        zoomFrame.bringSubviewToFront(zoomHandle)
+    }
+
+    @objc private func zoomFrameDragged(_ g: UIPanGestureRecognizer) {
+        guard let z = zoomView, let host = zoomFrame.superview else { return }
+        let t = g.translation(in: host)
+        switch g.state {
+        case .began: zoomRectStart = z.zoomRect; z.beginManualAdjust(); pdfScroll?.isScrollEnabled = false
+        case .changed: z.move(to: zoomRectStart.offsetBy(dx: t.x, dy: t.y))
+        default: pdfScroll?.isScrollEnabled = true
+        }
+    }
+
+    @objc private func zoomFrameResized(_ g: UIPanGestureRecognizer) {
+        guard let z = zoomView, let host = zoomFrame.superview else { return }
+        let t = g.translation(in: host)
+        switch g.state {
+        case .began: zoomRectStart = z.zoomRect; z.beginManualAdjust(); pdfScroll?.isScrollEnabled = false
+        case .changed: z.resizeFrame(width: zoomRectStart.width + t.x)
+        default: pdfScroll?.isScrollEnabled = true
+        }
     }
 
     private func closeZoom() {
@@ -1431,7 +1476,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
     }
 
     // the pen layer drawn at the zoom the page is shown at (it was drawn at the page's own size and stretched: blurry)
-    @objc private func scaleChanged() { for c in canvases.values { sharpen(c) } }
+    @objc private func scaleChanged() { for c in canvases.values { sharpen(c) }; if zoomView != nil { placeZoomHandle() } }
 
     private func sharpen(_ c: PKCanvasView) {
         let screen = UIScreen.main.scale
