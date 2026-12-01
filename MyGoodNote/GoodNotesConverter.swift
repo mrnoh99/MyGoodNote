@@ -29,7 +29,7 @@ enum GoodNotesConverter {
     static var stepHandler: (String) -> Void = { _ in }
 
     /// 진단용 구조 기록을 요소 종류마다 몇 개까지 남길지 (가져오기 한 번에 대해)
-    private static var dumpBudget: [String: Int] = [:]
+    static var dumpBudget: [String: Int] = [:]
     static func resetDumps() { dumpBudget = [:] }
 
     /// 읽지 못하는 파일이 있어도 알려 줄 필요 없는 것들
@@ -41,6 +41,18 @@ enum GoodNotesConverter {
 
     /// GoodNotes 4가 필기 좌표로 쓰는 쪽 너비
     private static let canvasWidth: CGFloat = 768
+
+    /// GoodNotes 5 이상 패키지의 폴더(index.events.pb가 있는 곳): 바로 그 안이거나 한두 단계 아래
+    static func gn5Root(in dir: URL) -> URL? {
+        let fm = FileManager.default
+        func has(_ u: URL) -> Bool { fm.fileExists(atPath: u.appendingPathComponent("index.events.pb").path) }
+        if has(dir) { return dir }
+        for a in (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [] {
+            if has(a) { return a }
+            for b in (try? fm.contentsOfDirectory(at: a, includingPropertiesForKeys: nil)) ?? [] where has(b) { return b }
+        }
+        return nil
+    }
 
     /// 패키지의 폴더(pages.record가 있는 곳): 바로 그 안이거나 한두 단계 아래
     static func packageRoot(in dir: URL) -> URL? {
@@ -198,7 +210,7 @@ enum GoodNotesConverter {
 
     /// PDFKit의 저장은 큰 문서에서 오래 걸리고 중간에 끊을 수 없어, 다른 줄기에서 하고 "건너뛰기"를 0.5초마다 확인합니다.
     /// 건너뛰면 nil (저장하던 줄기는 알아서 끝나도록 둡니다)
-    private static func interruptibleWrite(_ doc: PDFDocument, to url: URL) -> Bool? {
+    static func interruptibleWrite(_ doc: PDFDocument, to url: URL) -> Bool? {
         let sem = DispatchSemaphore(value: 0)
         let box = WriteResult()
         DispatchQueue.global(qos: .userInitiated).async {
@@ -474,9 +486,10 @@ enum GoodNotesConverter {
         return n
     }
 
-    private static func addInk(_ strokes: [Stroke], to page: PDFPage) -> Int {
+    /// canvasWidth: 필기 좌표계의 쪽 너비 (GoodNotes 4는 768, 5 이상은 쪽 템플릿의 너비)
+    static func addInk(_ strokes: [Stroke], to page: PDFPage, canvasWidth: CGFloat = canvasWidth) -> Int {
         let b = page.bounds(for: .cropBox)
-        guard b.width > 0 else { return 0 }
+        guard b.width > 0, canvasWidth > 0 else { return 0 }
         let s = b.width / canvasWidth
         var n = 0
         for st in strokes where st.points.count >= 2 {

@@ -81,7 +81,7 @@ final class ImportModel: ObservableObject {
 
     static let folderName = "GoodNotes 가져옴"
     /// 진단에 찍어 어느 빌드인지 알아보기 위한 표식 (기능을 바꿀 때마다 올립니다)
-    static let buildTag = "r14 필기·글상자·덮어쓰기"
+    static let buildTag = "r15 GoodNotes5 필기"
 
     /// 가져올 파일 하나를 넘겨주는 함수: (파일, 가져온 뒤의 상대 경로, 이 앱이 만든 임시 파일인지)
     typealias Emit = (_ url: URL, _ rel: String, _ owned: Bool) -> Void
@@ -511,12 +511,16 @@ final class ImportModel: ObservableObject {
             }
         }
         defer { try? fm.removeItem(at: path); if root != path { try? fm.removeItem(at: root) } }
-        guard let pkgRoot = GoodNotesConverter.packageRoot(in: root) else {
-            r.notes.append("GoodNotes 5 형식이라 필기를 읽을 수 없어 가져오지 않았습니다. PDF로 내보내 주세요.")
+        let out = path.deletingLastPathComponent().appendingPathComponent(title + ".pdf")
+        let c: GoodNotesConverter.Result
+        if let pkgRoot = GoodNotesConverter.packageRoot(in: root) {
+            c = GoodNotesConverter.convert(package: pkgRoot, to: out)            // GoodNotes 4
+        } else if let g5 = GoodNotesConverter.gn5Root(in: root) {
+            c = GoodNotesConverter.convertGN5(package: g5, to: out)              // GoodNotes 5 이상
+        } else {
+            r.notes.append("알 수 없는 GoodNotes 형식이라 가져오지 않았습니다. PDF로 내보내 주세요.")
             return
         }
-        let out = path.deletingLastPathComponent().appendingPathComponent(title + ".pdf")
-        let c = GoodNotesConverter.convert(package: pkgRoot, to: out)
         // 첫 줄은 "N쪽 PDF로 변환…" 요약이라 문제가 있을 때만 나머지 줄을 알립니다
         r.info.append(contentsOf: c.notes)
         r.info.append(contentsOf: c.dumps)
