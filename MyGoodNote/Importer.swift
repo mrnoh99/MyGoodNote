@@ -36,6 +36,18 @@ final class ImportModel: ObservableObject {
     @Published var pairs: [DupePair] = []
     /// 압축 파일 안의 구성과 오류 (왜 안 됐는지 보이도록)
     @Published var messages: [String] = []
+    /// 자체 진단: 자세한 기록 (복사해서 보낼 수 있게)
+    @Published var log: [String] = []
+    private let logStart = Date()
+
+    /// 기록 한 줄 (4000줄까지)
+    func addLog(_ text: String) {
+        let t = String(format: "%7.1fs ", Date().timeIntervalSince(logStart))
+        DispatchQueue.main.async {
+            if self.log.count < 4000 { self.log.append(t + text) }
+            else if self.log.count == 4000 { self.log.append("…기록이 너무 길어 여기서 줄였습니다") }
+        }
+    }
 
     static let folderName = "GoodNotes 가져옴"
 
@@ -92,6 +104,8 @@ final class ImportModel: ObservableObject {
             }
             func sorted(_ a: [(url: URL, rel: String)]) -> [(url: URL, rel: String)] { a.sorted { $0.rel.localizedStandardCompare($1.rel) == .orderedAscending } }
             pdfs = sorted(pdfs); docs = sorted(docs); zips = sorted(zips)
+            self.addLog("폴더 스캔: PDF \(pdfs.count), .goodnotes \(docs.count), zip \(zips.count), 기타 \(others.sorted { $0.value > $1.value }.prefix(8).map { "\($0.key.isEmpty ? "(없음)" : $0.key)=\($0.value)" }.joined(separator: ","))")
+            for (label, list) in [("PDF", pdfs), (".goodnotes", docs), ("zip", zips)] { for f in list.prefix(3) { self.addLog("  \(label) 예: \(f.rel)") } }
             let all = pdfs.count + docs.count + zips.count
             DispatchQueue.main.async { self.total = all }
             if all == 0 {
@@ -131,7 +145,7 @@ final class ImportModel: ObservableObject {
 
     /// 지난번에 가져와 같은 이름으로 이미 있는 파일인지
     static func alreadyImported(_ relPDF: String) -> Bool {
-        FileManager.default.fileExists(atPath: Library.folder.appendingPathComponent(ImportModel.folderName).appendingPathComponent(relPDF).path)
+        FileManager.default.fileExists(atPath: Library.folder.appendingPathComponent(ImportModel.folderName).appendingPathComponent(fixPath(relPDF)).path)
     }
 
     /// 압축 파일 안의 내용이 놓일 폴더: "이름.goodnotes.zip"은 문서 하나라 이름을 폴더로 쓰지 않고, 그 밖의 zip은 이름이 폴더가 됩니다
@@ -200,6 +214,7 @@ final class ImportModel: ObservableObject {
         else { ImportModel.convertPackage([name], in: dir, into: &r) }
         let title = (name as NSString).deletingPathExtension
         let relPDF = ((rel as NSString).deletingPathExtension) + ".pdf"
+        addLog("문서 \(rel): " + (r.info + r.errors).joined(separator: " / "))
         if r.converted > 0 { emit(dir.appendingPathComponent(title + ".pdf"), relPDF, true) } else { fail() }
         let lines = r.notes + r.errors
         if !lines.isEmpty { note((["\(rel):"] + lines).joined(separator: "\n  ")) }
@@ -213,7 +228,8 @@ final class ImportModel: ObservableObject {
         NSFileCoordinator().coordinate(readingItemAt: f, options: [], error: &coordError) { u in
             let archive: Archive
             do { archive = try Archive(url: u, accessMode: .read) } catch {
-                stats.problems.append("\(f.lastPathComponent): 압축 파일을 열지 못했습니다 (\(error.localizedDescription))")
+                addLog("압축 열기 실패 \(f.path): \(ImportModel.describe(error))")
+                stats.problems.append("\(f.lastPathComponent): 압축 파일을 열지 못했습니다 (\(ImportModel.describe(error)))")
                 fail(); return
             }
             stats.archives += 1
@@ -275,6 +291,7 @@ final class ImportModel: ObservableObject {
                     }
                     var r = ZipResult()
                     ImportModel.convertPackage(pkg, in: dir, into: &r)
+                    addLog("문서 \(key): " + (r.info + r.errors).joined(separator: " / ") + (firstError.map { " / 추출 오류: \($0)" } ?? ""))
                     stats.strokes += r.strokes
                     if r.converted > 0 {
                         stats.converted += 1
@@ -309,14 +326,15 @@ final class ImportModel: ObservableObject {
                 stats.problems.append("\(f.lastPathComponent): 가져올 PDF나 GoodNotes 문서가 없습니다")
             }
         }
-        if let e = coordError { stats.problems.append("\(f.lastPathComponent): 읽지 못했습니다 (\(e.localizedDescription))"); fail() }
+        if let e = coordError { addLog("압축 읽기 실패 \(f.path): \(ImportModel.describe(e))"); stats.problems.append("\(f.lastPathComponent): 읽지 못했습니다 (\(ImportModel.describe(e)))"); fail() }
     }
 
     private func start(library: Library, release: @escaping () -> Void, producer: @escaping (@escaping Emit) -> Void) {
         guard !running else { return }
         running = true; finished = false
-        found = 0; total = 0; skipped = 0; copied = 0; duplicates = 0; failed = 0; pairs = []; messages = []
+        found = 0; total = 0; skipped = 0; copied = 0; duplicates = 0; failed = 0; pairs = []; messages = []; log = []
         status = "시작하는 중…"
+        addLog("가져오기 시작")
         UIApplication.shared.isIdleTimerDisabled = true // 오래 걸려도 화면이 꺼지지 않게
         let target = Library.folder.appendingPathComponent(ImportModel.folderName)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -339,7 +357,9 @@ final class ImportModel: ObservableObject {
 
             var madeNow = Set<String>() // 이번에 만든 것 (같은 이름의 다른 문서를 "이미 가져옴"으로 착각하지 않도록)
             // 파일 하나를 받을 때마다 바로: 해시 → 같은 파일이면 건너뜀 → 라이브러리로 옮김
-            let handle: Emit = { url, rel, owned in
+            let handle: Emit = { url, rawRel, owned in
+                let rel = ImportModel.fixPath(rawRel)
+                if rel != rawRel { self.addLog("이름 보정: \(rawRel) → \(rel)") }
                 DispatchQueue.main.async { self.found += 1 }
                 var tmp = url
                 if !owned {
@@ -350,16 +370,27 @@ final class ImportModel: ObservableObject {
                     NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordError) { u in
                         do { try fm.copyItem(at: u, to: tmp) } catch { copyError = error }
                     }
-                    if let e = coordError ?? copyError { self.note("\(rel): 읽지 못했습니다 — \(e.localizedDescription)"); self.fail(); try? fm.removeItem(at: tmp); return }
+                    if let e = coordError ?? copyError {
+                        let why = ImportModel.describe(e)
+                        self.addLog("복사 실패 \(rel): \(why) (원본 \(url.path))")
+                        self.note("\(rel): 읽지 못했습니다 — \(why)"); self.fail(); try? fm.removeItem(at: tmp); return
+                    }
                 }
-                guard let h = ImportModel.hash(tmp) else { self.note("\(rel): 파일을 읽지 못했습니다"); self.fail(); try? fm.removeItem(at: tmp); return }
+                let hr = ImportModel.hashResult(tmp)
+                guard let h = hr.hash else {
+                    let size = (try? fm.attributesOfItem(atPath: tmp.path)[.size] as? Int) ?? -1
+                    self.addLog("해시 실패 \(rel): \(hr.error ?? "알 수 없음") (크기 \(size))")
+                    self.note("\(rel): 파일을 읽지 못했습니다 — \(hr.error ?? "알 수 없음")"); self.fail(); try? fm.removeItem(at: tmp); return
+                }
                 // 변환해서 만든 파일이 지난번에 가져온 자리에 이미 있으면 다시 만들지 않습니다(변환 결과는 매번 조금씩 달라 해시로는 같은 파일로 안 보입니다)
                 if owned, !madeNow.contains(rel), ImportModel.alreadyImported(rel) {
+                    self.addLog("건너뜀(이미 있음) \(rel)")
                     DispatchQueue.main.async { self.skipped += 1 }
                     try? fm.removeItem(at: tmp)
                     return
                 }
                 if byHash[h] != nil {
+                    self.addLog("건너뜀(같은 내용) \(rel) = \(byHash[h]!.lastPathComponent)")
                     DispatchQueue.main.async { self.duplicates += 1 }
                     try? fm.removeItem(at: tmp)
                     return
@@ -369,10 +400,12 @@ final class ImportModel: ObservableObject {
                     try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
                     try fm.moveItem(at: tmp, to: dest)
                 } catch {
-                    self.note("\(rel): 저장하지 못했습니다 — \(error.localizedDescription)"); self.fail(); try? fm.removeItem(at: tmp)
+                    self.addLog("저장 실패 \(rel): \(ImportModel.describe(error))")
+                    self.note("\(rel): 저장하지 못했습니다 — \(ImportModel.describe(error))"); self.fail(); try? fm.removeItem(at: tmp)
                     return
                 }
                 madeNow.insert(rel)
+                self.addLog("가져옴 \(rel)")
                 let key = ImportModel.key(((rel as NSString).lastPathComponent as NSString).deletingPathExtension)
                 if let other = byName[key], other.hash != h {
                     let pair = ImportModel.pair(new: dest, existing: other.url)
@@ -394,7 +427,7 @@ final class ImportModel: ObservableObject {
         }
     }
 
-    struct ZipResult { var converted = 0; var strokes = 0; var errors: [String] = []; var notes: [String] = [] }
+    struct ZipResult { var converted = 0; var strokes = 0; var errors: [String] = []; var notes: [String] = []; var info: [String] = [] }
 
     /// 풀어 놓은 .goodnotes(폴더이거나 zip 파일)를 PDF 하나로 바꿔 같은 자리에 둡니다. 원본 조각은 지웁니다.
     static func convertPackage(_ pkg: [String], in dir: URL, into r: inout ZipResult) {
@@ -425,6 +458,7 @@ final class ImportModel: ObservableObject {
         let out = path.deletingLastPathComponent().appendingPathComponent(title + ".pdf")
         let c = GoodNotesConverter.convert(package: pkgRoot, to: out)
         // 첫 줄은 "N쪽 PDF로 변환…" 요약이라 문제가 있을 때만 나머지 줄을 알립니다
+        r.info.append(contentsOf: c.notes)
         r.notes.append(contentsOf: c.notes.dropFirst())
         if c.pdf != nil { r.converted += 1; r.strokes += c.strokes } else { r.notes.append(contentsOf: c.notes.prefix(1)) }
     }
@@ -438,6 +472,23 @@ final class ImportModel: ObservableObject {
             out.append(part)
         }
         return out
+    }
+
+    /// 복사해서 보낼 수 있는 진단 문서: 앱·기기 정보, 숫자, 화면 메시지, 자세한 기록
+    func diagnosticText(library: Library) -> String {
+        let info = Bundle.main.infoDictionary
+        let values = try? URL(fileURLWithPath: NSHomeDirectory()).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        let free: Int64? = values?.volumeAvailableCapacityForImportantUsage
+        var t = "MyGoodNotes 가져오기 진단\n"
+        t += "앱 \(info?["CFBundleShortVersionString"] as? String ?? "?") (\(info?["CFBundleVersion"] as? String ?? "?"))\n"
+        t += "기기 \(UIDevice.current.model) · \(UIDevice.current.systemName) \(UIDevice.current.systemVersion)\n"
+        t += "남은 저장 공간 \(free.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "알 수 없음")\n"
+        t += "iCloud \(library.iCloudReady ? "연결됨" : "연결 안 됨") · 라이브러리 \(Library.folder.path)\n"
+        t += "상태: \(running ? "진행 중" : finished ? "끝남" : "시작 전") · \(status)\n"
+        t += "전체 \(total) · 찾음 \(found) · 가져옴 \(copied) · 이미 가져옴 \(skipped) · 같은 파일 \(duplicates) · 실패 \(failed) · 이름 같은 쌍 \(pairs.count)\n"
+        if !messages.isEmpty { t += "\n[화면 메시지]\n" + messages.joined(separator: "\n") + "\n" }
+        t += "\n[기록]\n" + log.joined(separator: "\n") + "\n"
+        return t
     }
 
     /// 이름 비교용: 대소문자, 앞뒤 공백, 끝의 " (1)" 번호를 무시
@@ -478,16 +529,39 @@ final class ImportModel: ObservableObject {
         return out.sorted { $0.1.localizedStandardCompare($1.1) == .orderedAscending }
     }
 
-    static func hash(_ url: URL) -> String? {
-        guard let h = try? FileHandle(forReadingFrom: url) else { return nil }
-        defer { try? h.close() }
-        var sha = SHA256()
-        while true {
-            guard let chunk = try? h.read(upToCount: 1 << 20) else { return nil }
-            if chunk.isEmpty { break }
-            sha.update(data: chunk)
+    /// 파일의 SHA-256. 파일 끝에서 read가 nil을 주는 것은 정상이라 읽기 실패로 보지 않습니다.
+    static func hashResult(_ url: URL) -> (hash: String?, error: String?) {
+        do {
+            let h = try FileHandle(forReadingFrom: url)
+            defer { try? h.close() }
+            var sha = SHA256()
+            while let chunk = try h.read(upToCount: 1 << 20), !chunk.isEmpty { sha.update(data: chunk) }
+            return (sha.finalize().map { String(format: "%02x", $0) }.joined(), nil)
+        } catch {
+            return (nil, describe(error))
         }
-        return sha.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func hash(_ url: URL) -> String? { hashResult(url).hash }
+
+    /// 오류를 진단에 쓸 수 있게: 종류와 번호, 설명, 밑에 깔린 오류까지
+    static func describe(_ error: Error) -> String {
+        let e = error as NSError
+        var t = "\(e.domain) \(e.code): \(e.localizedDescription)"
+        if let u = e.userInfo[NSUnderlyingErrorKey] as? NSError { t += " [\(u.domain) \(u.code): \(u.localizedDescription)]" }
+        return t
+    }
+
+    /// 파일 앱이 한글 이름을 잘못 읽어 깨뜨린 경우(예: "ßäëßà┤…", CP437로 읽은 UTF-8)를 되돌리고, 한글을 NFC로 합칩니다
+    static func fixName(_ s: String) -> String {
+        var t = s
+        if s.unicodeScalars.contains(where: { $0.value > 127 }), let d = s.data(using: .dosLatinUS),
+           let u = String(data: d, encoding: .utf8), u != s, u.unicodeScalars.contains(where: { $0.value > 127 }) { t = u }
+        return t.precomposedStringWithCanonicalMapping
+    }
+
+    static func fixPath(_ rel: String) -> String {
+        rel.split(separator: "/", omittingEmptySubsequences: false).map { fixName(String($0)) }.joined(separator: "/")
     }
 
     private static func freeURL(_ u: URL) -> URL {
@@ -511,6 +585,7 @@ struct ImportSheet: View {
     @State private var pickingFolder = false
     @State private var pickingFiles = false
     @State private var showHelp = false
+    @State private var copiedNote = false
     let firstRun: Bool
     var start: ImportStart = .none
 
@@ -547,6 +622,7 @@ struct ImportSheet: View {
                         }
                     }
                     if !model.pairs.isEmpty { pairsView }
+                    if model.running || model.finished || !model.log.isEmpty { diagnosticsButtons }
 
                     Button { pickingFolder = true } label: {
                         Label(model.finished ? "다른 폴더 가져오기" : "폴더 선택 (PDF · GoodNotes 문서)", systemImage: "folder.badge.plus").frame(maxWidth: .infinity)
@@ -580,6 +656,23 @@ struct ImportSheet: View {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                 if start == .folder { pickingFolder = true } else { pickingFiles = true }
             }
+        }
+    }
+
+    /// 진단 정보를 복사하거나 공유 (문제가 생겼을 때 그대로 보내면 됩니다)
+    private var diagnosticsButtons: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Button {
+                    UIPasteboard.general.string = model.diagnosticText(library: library)
+                    copiedNote = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copiedNote = false }
+                } label: { Label(copiedNote ? "복사했습니다" : "진단 정보 복사", systemImage: copiedNote ? "checkmark" : "doc.on.doc") }
+                    .buttonStyle(.bordered)
+                ShareLink(item: model.diagnosticText(library: library)) { Label("공유", systemImage: "square.and.arrow.up") }
+                    .buttonStyle(.bordered)
+            }
+            Text("기록 \(model.log.count)줄 · 문제가 생기면 \"진단 정보 복사\"를 눌러 붙여 넣어 보내 주세요.").font(.caption).foregroundStyle(.secondary)
         }
     }
 
