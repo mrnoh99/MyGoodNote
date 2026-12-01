@@ -8,11 +8,13 @@
 
 /* Begin PBXBuildFile section */
 		010BD238325AA5DFBB36465B /* Library.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A36447270FF09FCA1439C17 /* Library.swift */; };
+		48F0DE3DA59EFC19BECF88B2 /* GoodNotesConverter.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1121F67DA7ADAB31F567B2A /* GoodNotesConverter.swift */; };
 		8E7782974C47FF191252E31F /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A17FE79F3E7F9881D56256D3 /* Assets.xcassets */; };
 		9152A9412278295E9DA1E63E /* ZoomWriting.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5EE5C0643B1F4C60E3DA9E59 /* ZoomWriting.swift */; };
 		94A0FCC2EACD324B04401B58 /* Notebook.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3DB8E44A1CC321F5FFA2F530 /* Notebook.swift */; };
 		B1F626CEFA2B225780C2A296 /* ZIPFoundation in Frameworks */ = {isa = PBXBuildFile; productRef = 35EA67A9E70717FBF25B4176 /* ZIPFoundation */; };
 		B683FDB29B686AFC55D177E4 /* Importer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2CEE08DF916667E4B18E3187 /* Importer.swift */; };
+		C4F70F01125691D627E9E6EA /* BPlist.swift in Sources */ = {isa = PBXBuildFile; fileRef = 711FA18AD48B8577D5EA1A63 /* BPlist.swift */; };
 		D72B5F179BE90A93F0C40FE5 /* Dictation.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD4297B14F0F4343FF00DE0D /* Dictation.swift */; };
 		DD248FB8E8E0655A0CD286CA /* NoteController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5BC90D3F737866EC4844E155 /* NoteController.swift */; };
 		E526B308F8F98589E9FCFBE8 /* MyGoodNoteApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2FA63C7C2584B20042D21E94 /* MyGoodNoteApp.swift */; };
@@ -26,9 +28,11 @@
 		3DB8E44A1CC321F5FFA2F530 /* Notebook.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Notebook.swift; sourceTree = "<group>"; };
 		5BC90D3F737866EC4844E155 /* NoteController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NoteController.swift; sourceTree = "<group>"; };
 		5EE5C0643B1F4C60E3DA9E59 /* ZoomWriting.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZoomWriting.swift; sourceTree = "<group>"; };
+		711FA18AD48B8577D5EA1A63 /* BPlist.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BPlist.swift; sourceTree = "<group>"; };
 		764EA64BD079B13C245F4989 /* MyGoodNote.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = MyGoodNote.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		9A36447270FF09FCA1439C17 /* Library.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Library.swift; sourceTree = "<group>"; };
 		A17FE79F3E7F9881D56256D3 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		B1121F67DA7ADAB31F567B2A /* GoodNotesConverter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GoodNotesConverter.swift; sourceTree = "<group>"; };
 		B6466E65350C3A28E28435DA /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		CD4297B14F0F4343FF00DE0D /* Dictation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Dictation.swift; sourceTree = "<group>"; };
 		E097624AE87CBD385D579FBC /* Panels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Panels.swift; sourceTree = "<group>"; };
@@ -58,7 +62,9 @@
 			isa = PBXGroup;
 			children = (
 				A17FE79F3E7F9881D56256D3 /* Assets.xcassets */,
+				711FA18AD48B8577D5EA1A63 /* BPlist.swift */,
 				CD4297B14F0F4343FF00DE0D /* Dictation.swift */,
+				B1121F67DA7ADAB31F567B2A /* GoodNotesConverter.swift */,
 				2CEE08DF916667E4B18E3187 /* Importer.swift */,
 				B6466E65350C3A28E28435DA /* Info.plist */,
 				9A36447270FF09FCA1439C17 /* Library.swift */,
@@ -152,7 +158,9 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				C4F70F01125691D627E9E6EA /* BPlist.swift in Sources */,
 				D72B5F179BE90A93F0C40FE5 /* Dictation.swift in Sources */,
+				48F0DE3DA59EFC19BECF88B2 /* GoodNotesConverter.swift in Sources */,
 				B683FDB29B686AFC55D177E4 /* Importer.swift in Sources */,
 				010BD238325AA5DFBB36465B /* Library.swift in Sources */,
 				E526B308F8F98589E9FCFBE8 /* MyGoodNoteApp.swift in Sources */,
