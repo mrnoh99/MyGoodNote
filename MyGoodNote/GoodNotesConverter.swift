@@ -40,7 +40,8 @@ enum GoodNotesConverter {
     }
 
     /// GoodNotes 4가 필기 좌표로 쓰는 쪽 너비
-    private static let canvasWidth: CGFloat = 768
+    /// 필기 좌표계는 PDF 쪽 크기의 11/6배 (템플릿 419→768, 454→832, 569→1043, A4 595→1091). 그래서 쪽 너비와 상관없이 배율은 6/11
+    static let canvasScale: CGFloat = 11.0 / 6.0
 
     /// GoodNotes 5 이상 패키지의 폴더(index.events.pb가 있는 곳): 바로 그 안이거나 한두 단계 아래
     static func gn5Root(in dir: URL) -> URL? {
@@ -271,7 +272,7 @@ enum GoodNotesConverter {
             case "GNQuadraticLine2":
                 // p: 점 목록(x, y 실수 쌍), t: 굵기. 점들은 둥글게 이어서 그립니다
                 if case .data(let blob)? = arc.field(item, "p"), let pts = quadraticPoints(blob), let t = KeyedArchive.real(arc.field(item, "t")) {
-                    out.strokes.append(Stroke(points: smooth(pts), width: CGFloat(t), color: color))
+                    out.strokes.append(Stroke(points: quadPath(pts), width: CGFloat(t), color: color))
                 } else { fail(cls, item) }
             case "GNLongDot":
                 if let a = point(arc.field(item, "c1")), let b = point(arc.field(item, "c2")),
@@ -320,7 +321,7 @@ enum GoodNotesConverter {
     }
 
     /// 점들의 가운데를 이어 가며 둥글게(2차 곡선) 그려, 곡선 위의 점들로 바꿉니다 (PDF 필기 주석은 꺾은선만 받음)
-    private static func smooth(_ p: [CGPoint]) -> [CGPoint] {
+    private static func smoothUnused(_ p: [CGPoint]) -> [CGPoint] {
         guard p.count >= 3 else { return p }
         var out: [CGPoint] = [p[0]]
         var start = p[0]
@@ -393,7 +394,7 @@ enum GoodNotesConverter {
 
     /// 획의 'd' 값: "tpl\0" + 길이 + 서식 "A(S(uu))A(S(uu))A(v)" + [개수, (x, y) float32 쌍들] 두 묶음(획 양쪽 가장자리) + 나머지.
     /// 두 가장자리의 가운데를 이은 선과 두 가장자리 사이의 평균 폭으로 바꿉니다.
-    private static func centerline(_ b: Data) -> (points: [CGPoint], width: CGFloat)? {
+    static func centerline(_ b: Data) -> (points: [CGPoint], width: CGFloat)? {
         let bytes = [UInt8](b)
         guard bytes.count > 40, bytes[0] == 0x74, bytes[1] == 0x70, bytes[2] == 0x6c, bytes[3] == 0 else { return nil }
         var i = 8
@@ -426,12 +427,23 @@ enum GoodNotesConverter {
         }
         let n = max(a.count, c.count)
         let ra = resample(a, n), rc = resample(c, n)
-        var mid: [CGPoint] = [], total: CGFloat = 0
-        for k in 0..<n {
-            mid.append(CGPoint(x: (ra[k].x + rc[k].x) / 2, y: (ra[k].y + rc[k].y) / 2))
-            total += hypot(ra[k].x - rc[k].x, ra[k].y - rc[k].y)
+        var mid: [CGPoint] = []
+        for k in 0..<n { mid.append(CGPoint(x: (ra[k].x + rc[k].x) / 2, y: (ra[k].y + rc[k].y) / 2)) }
+        // 폭: 한쪽 가장자리의 점에서 다른 쪽 선까지의 가장 가까운 거리의 중앙값 (인덱스를 맞춰 재면 두껍게 나옴)
+        var dists: [CGFloat] = []
+        for q in a {
+            var best = CGFloat.greatestFiniteMagnitude
+            for k in 1..<c.count {
+                let p0 = c[k - 1], p1 = c[k]
+                let dx = p1.x - p0.x, dy = p1.y - p0.y
+                let l2 = dx * dx + dy * dy
+                let t = l2 > 0 ? max(0, min(1, ((q.x - p0.x) * dx + (q.y - p0.y) * dy) / l2)) : 0
+                best = min(best, hypot(q.x - (p0.x + dx * t), q.y - (p0.y + dy * t)))
+            }
+            dists.append(best)
         }
-        return (mid, max(0.6, total / CGFloat(n)))
+        dists.sort()
+        return (mid, max(0.6, dists[dists.count / 2]))
     }
 
     /// 점 목록을 길이 비례로 n개로 다시 뽑습니다
@@ -453,13 +465,37 @@ enum GoodNotesConverter {
         return out
     }
 
+    /// 2차 곡선 구간들을 표본 점으로: 시작점에서 (제어점, 끝점) 쌍마다 곡선을 이음.
+    /// GoodNotes 4의 GNQuadraticLine2는 점이 [시작, 제어1, 끝1, 제어2, 끝2…]처럼 홀수 개로 들어 있음
+    static func sampleQuad(start: CGPoint, segments: [(c: CGPoint, e: CGPoint)]) -> [CGPoint] {
+        var out: [CGPoint] = [start]
+        var p0 = start
+        for seg in segments {
+            for k in 1...6 {
+                let t = CGFloat(k) / 6, u = 1 - t
+                out.append(CGPoint(x: u * u * p0.x + 2 * u * t * seg.c.x + t * t * seg.e.x,
+                                   y: u * u * p0.y + 2 * u * t * seg.c.y + t * t * seg.e.y))
+            }
+            p0 = seg.e
+        }
+        return out
+    }
+
+    private static func quadPath(_ p: [CGPoint]) -> [CGPoint] {
+        guard p.count >= 3, p.count % 2 == 1 else { return p } // 짝수 개면 곡선 구조가 아니라 그대로 꺾은선
+        var segs: [(c: CGPoint, e: CGPoint)] = []
+        var i = 1
+        while i + 1 < p.count { segs.append((p[i], p[i + 1])); i += 2 }
+        return sampleQuad(start: p[0], segments: segs)
+    }
+
     // MARK: PDF에 Ink 주석으로 넣기 (이 앱이 필기를 저장하는 방식과 같음: NoteController.writeInk)
 
     /// 글상자를 PDF의 글상자(FreeText) 주석으로 넣습니다. 높이는 글 길이에서 계산합니다.
     private static func addTexts(_ texts: [TextBox], to page: PDFPage) -> Int {
         let b = page.bounds(for: .cropBox)
         guard b.width > 0 else { return 0 }
-        let s = b.width / canvasWidth
+        let s = 1 / canvasScale
         var n = 0
         for t in texts where !t.text.isEmpty {
             let size = max(4, t.fontSize * s)
@@ -486,11 +522,13 @@ enum GoodNotesConverter {
         return n
     }
 
-    /// canvasWidth: 필기 좌표계의 쪽 너비 (GoodNotes 4는 768, 5 이상은 쪽 템플릿의 너비)
-    static func addInk(_ strokes: [Stroke], to page: PDFPage, canvasWidth: CGFloat = canvasWidth) -> Int {
+    /// canvasWidth: 필기 좌표계의 쪽 너비 (없으면 PDF 쪽 너비의 11/6배: GoodNotes 4는 늘 그렇고, 5 이상은 쪽 템플릿의 너비를 넘겨줌)
+    static func addInk(_ strokes: [Stroke], to page: PDFPage, canvasWidth: CGFloat? = nil) -> Int {
         let b = page.bounds(for: .cropBox)
-        guard b.width > 0, canvasWidth > 0 else { return 0 }
-        let s = b.width / canvasWidth
+        guard b.width > 0 else { return 0 }
+        let cw = canvasWidth ?? b.width * canvasScale
+        guard cw > 0 else { return 0 }
+        let s = b.width / cw
         var n = 0
         for st in strokes where st.points.count >= 2 {
             let a = PDFAnnotation(bounds: b, forType: .ink, withProperties: nil)

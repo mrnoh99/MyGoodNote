@@ -76,8 +76,9 @@ extension GoodNotesConverter {
                     r.dumps.append("구조 G5 템플릿 PDF쪽수=\(d.pageCount) 필드5=\(t.pdfPage.map(String.init) ?? "없음") → 쪽 \(idx + 1)")
                 }
             }
-            let w = t.width > 0 ? t.width : 833
-            let h = t.height > 0 ? t.height : 1078
+            let srcW = src?.page(at: idx)?.bounds(for: .cropBox)
+            let w = t.width > 0 ? t.width : (srcW.map { $0.width * canvasScale } ?? 833)
+            let h = t.height > 0 ? t.height : (srcW.map { $0.height * canvasScale } ?? 1078)
             var ink: [Stroke] = []
             if let noteID = incrementUUID(p.id) {
                 let nf = dir.appendingPathComponent("notes").appendingPathComponent(noteID)
@@ -180,10 +181,12 @@ extension GoodNotesConverter {
                     fail("G5 획", "필드 \(PB.describe(PB.fields(body.bytes)))"); continue
                 }
                 guard !blob.isEmpty else { continue }
-                guard let dec = LZ4.bv41(blob), let pts = tplPoints(dec) else {
+                // 작은 획은 압축 없이 "tpl"로 바로 시작함
+                let isRaw = blob.count >= 4 && blob[0] == 0x74 && blob[1] == 0x70 && blob[2] == 0x6c && blob[3] == 0
+                guard let dec = isRaw ? blob : LZ4.bv41(blob), let shape = strokeShape(dec) else {
                     fail("G5 획 데이터", "압축 \(blob.prefix(12).map { String(format: "%02x", $0) }.joined()) 필드 \(PB.describe(st))"); continue
                 }
-                if pts.isEmpty { continue } // 지워진 획
+                if shape.points.isEmpty { continue } // 지워진 획
                 let pen = PB.int(st, 3) ?? 1
                 if pen != 1, dumpBudget["G5 펜 종류 \(pen)", default: 0] < 2 {
                     dumpBudget["G5 펜 종류 \(pen)", default: 0] += 1
@@ -192,17 +195,76 @@ extension GoodNotesConverter {
                 var c: [Int: CGFloat] = [:]
                 if let cf = PB.sub(st, 4) { for f in cf where f.wire == 5 { c[f.number] = CGFloat(PB.floatValue(f)) } }
                 let color = UIColor(red: c[1] ?? 0, green: c[2] ?? 0, blue: c[3] ?? 0, alpha: c[4] ?? 1)
-                var points = pts.map { CGPoint(x: $0.x, y: $0.y) }
+                var points = shape.points
                 if points.count == 1 { points.append(CGPoint(x: points[0].x + 0.1, y: points[0].y)) }
-                let width = max(0.5, pts.map { $0.w }.reduce(0, +) / CGFloat(pts.count))
-                out.append(Stroke(points: points, width: width, color: color))
-            } else if nums.isSubset(of: [1, 2, 3, 8, 9]) {
+                out.append(Stroke(points: points, width: max(0.5, shape.width), color: color))
+            } else if nums.isSubset(of: [1, 2, 3, 4, 8, 9]) && !(nums == [1] ) {
                 continue // 획 앞에 붙는 머리(식별 번호·버전)
             } else {
                 fail("G5 요소 필드 \(nums.sorted().map(String.init).joined(separator: ","))", PB.describe(fs))
             }
         }
         return out
+    }
+
+    /// 획 데이터에서 (점들, 굵기). 서식이 세 가지:
+    /// - "vA(v)A(u)A(u)…" (펜): 세 번째 배열이 (x, y, 굵기) 점들
+    /// - "A(S(uu))A(S(uu))A(v)" (GoodNotes 4에서 온 가변 굵기 획): 획 양쪽 윤곽선 → 가운데 선과 평균 폭
+    /// - "vuA(v)A(S(uu))A(S(uuuu))vA(f)" (형광펜·얇은 선): u = 굵기, 시작점 하나 + (제어점, 끝점) 2차 곡선 구간들
+    static func strokeShape(_ d: [UInt8]) -> (points: [CGPoint], width: CGFloat)? {
+        guard d.count > 12, d[0] == 0x74, d[1] == 0x70, d[2] == 0x6c, d[3] == 0 else { return nil }
+        var e = 8
+        while e < d.count, d[e] != 0 { e += 1 }
+        let sig = String(decoding: d[8..<e], as: UTF8.self)
+        if sig.hasPrefix("vA(v)A(u)A(u)") {
+            guard let pts = tplPoints(d) else { return nil }
+            if pts.isEmpty { return ([], 0) }
+            return (pts.map { CGPoint(x: $0.x, y: $0.y) }, pts.map { $0.w }.reduce(0, +) / CGFloat(pts.count))
+        }
+        if sig.hasPrefix("A(S(uu))A(S(uu))") {
+            if emptyEdges(d, from: e + 1) { return ([], 0) }
+            guard let s = centerline(Data(d)) else { return nil }
+            return (s.points, s.width)
+        }
+        if sig.hasPrefix("vuA(v)A(S(uu))A(S(uuuu))") { return quadStroke(d, from: e + 1) }
+        return nil
+    }
+
+    /// 양쪽 윤곽선의 점이 하나도 없으면(지워진 획) true
+    private static func emptyEdges(_ d: [UInt8], from: Int) -> Bool {
+        guard from + 4 <= d.count else { return false }
+        func u32(_ at: Int) -> Int { Int(d[at]) | Int(d[at + 1]) << 8 | Int(d[at + 2]) << 16 | Int(d[at + 3]) << 24 }
+        let n1 = u32(from)
+        guard n1 >= 0, from + 4 + n1 * 8 + 4 <= d.count else { return false }
+        return n1 == 0 && u32(from + 4) == 0
+    }
+
+    private static func quadStroke(_ d: [UInt8], from: Int) -> (points: [CGPoint], width: CGFloat)? {
+        var i = from + 2 // v
+        func u32(_ at: Int) -> Int { Int(d[at]) | Int(d[at + 1]) << 8 | Int(d[at + 2]) << 16 | Int(d[at + 3]) << 24 }
+        func f32(_ at: Int) -> CGFloat {
+            let bits = UInt32(d[at]) | UInt32(d[at + 1]) << 8 | UInt32(d[at + 2]) << 16 | UInt32(d[at + 3]) << 24
+            return CGFloat(Float(bitPattern: bits))
+        }
+        guard i + 4 <= d.count else { return nil }
+        let width = f32(i); i += 4
+        guard i + 4 <= d.count else { return nil }
+        let nv = u32(i); i += 4 + 2 * nv
+        guard nv >= 0, i + 4 <= d.count else { return nil }
+        let n2 = u32(i); i += 4
+        guard n2 >= 0, n2 < 100_000, i + n2 * 8 <= d.count else { return nil }
+        let startAt = i; i += n2 * 8
+        guard i + 4 <= d.count else { return nil }
+        let n3 = u32(i); i += 4
+        guard n3 >= 0, n3 < 1_000_000, i + n3 * 16 <= d.count else { return nil }
+        if n2 == 0 { return ([], width) } // 지워진 획
+        var segs: [(c: CGPoint, e: CGPoint)] = []
+        segs.reserveCapacity(n3)
+        for k in 0..<n3 {
+            let b = i + k * 16
+            segs.append((CGPoint(x: f32(b), y: f32(b + 4)), CGPoint(x: f32(b + 8), y: f32(b + 12))))
+        }
+        return (sampleQuad(start: CGPoint(x: f32(startAt), y: f32(startAt + 4)), segments: segs), width)
     }
 
     /// 획 데이터("tpl\0" 용기)에서 점 (x, y, 굵기) 목록: 세 번째 배열
