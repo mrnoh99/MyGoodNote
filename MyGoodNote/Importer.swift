@@ -42,8 +42,16 @@ final class ImportModel: ObservableObject {
     /// 가져올 파일 하나를 넘겨주는 함수: (파일, 가져온 뒤의 상대 경로, 이 앱이 만든 임시 파일인지)
     typealias Emit = (_ url: URL, _ rel: String, _ owned: Bool) -> Void
 
-    /// 폴더: 안의 PDF와 GoodNotes 문서(.goodnotes)를 폴더 구조 그대로. 압축을 풀어 둔 트리를 고르는 것이 이 경우입니다.
-    /// 이미 가져와 같은 자리에 있는 문서는 다시 변환하지 않고 건너뛰므로, 중간에 멈췄거나 다시 고르면 이어서 갑니다.
+    /// 압축 처리 중 모아 두는 숫자와 문제들 (압축 안의 압축까지 합쳐서 한 번에 보고하려고)
+    final class ZipStats {
+        var seen = 0, converted = 0, strokes = 0, archives = 0
+        var problems: [String] = []
+        var others: [String: Int] = [:]
+        func other(_ ext: String) { others[ext, default: 0] += 1 }
+    }
+
+    /// 폴더: 안의 PDF · GoodNotes 문서(.goodnotes) · 압축 파일(.zip, 보통 "이름.goodnotes.zip")을 폴더 구조 그대로.
+    /// 압축을 풀어 둔 트리를 고르는 것이 이 경우입니다. 이미 가져와 같은 자리에 있는 문서는 건너뛰므로 이어서 갑니다.
     func run(folder: URL, library: Library) {
         let scoped = folder.startAccessingSecurityScopedResource()
         let work = FileManager.default.temporaryDirectory.appendingPathComponent("gn-\(UUID().uuidString)")
@@ -58,40 +66,78 @@ final class ImportModel: ObservableObject {
                 let p = u.resolvingSymlinksInPath().path
                 return p.hasPrefix(base + "/") ? String(p.dropFirst(base.count + 1)) : u.lastPathComponent
             }
-            // 1) 전체 목록: PDF와 GoodNotes 문서
-            let pdfs = ImportModel.scan(folder)
-            var docs: [(url: URL, rel: String)] = []
+            // 1) 전체 목록 (한 번만 훑음)
+            var pdfs: [(url: URL, rel: String)] = [], docs: [(url: URL, rel: String)] = [], zips: [(url: URL, rel: String)] = []
+            var others: [String: Int] = [:]
+            var seen = Set<String>()
             if let e = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: [.isDirectoryKey], options: []) {
-                for case let u as URL in e where u.pathExtension.lowercased() == "goodnotes" {
-                    e.skipDescendants()
+                for case let u as URL in e {
+                    var real = u
                     let name = u.lastPathComponent
-                    if name.hasPrefix(".") || u.pathComponents.contains("__MACOSX") { continue }
-                    docs.append((u, rel(u)))
+                    if u.pathComponents.contains("__MACOSX") { continue }
+                    if name.hasPrefix("."), name.hasSuffix(".icloud") {
+                        // 아직 내려받지 않은 파일: 실제 이름으로 셉니다(읽을 때 내려받음)
+                        real = u.deletingLastPathComponent().appendingPathComponent(String(name.dropFirst().dropLast(".icloud".count)))
+                    } else if name.hasPrefix(".") { continue }
+                    let isDir = (try? u.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                    let ext = real.pathExtension.lowercased()
+                    let r = rel(real)
+                    guard seen.insert(r).inserted else { continue }
+                    if ext == "goodnotes" { e.skipDescendants(); docs.append((real, r)) }
+                    else if isDir { continue }
+                    else if ext == "pdf" { pdfs.append((real, r)) }
+                    else if ext == "zip" { zips.append((real, r)) }
+                    else { others[ext, default: 0] += 1 }
                 }
             }
-            docs.sort { $0.rel.localizedStandardCompare($1.rel) == .orderedAscending }
-            let all = pdfs.count + docs.count
+            func sorted(_ a: [(url: URL, rel: String)]) -> [(url: URL, rel: String)] { a.sorted { $0.rel.localizedStandardCompare($1.rel) == .orderedAscending } }
+            pdfs = sorted(pdfs); docs = sorted(docs); zips = sorted(zips)
+            let all = pdfs.count + docs.count + zips.count
             DispatchQueue.main.async { self.total = all }
-            if all == 0 { self.note("선택한 폴더에서 PDF나 GoodNotes 문서(.goodnotes)를 찾지 못했습니다.") ; return }
-            // 2) 하나씩 (문서마다 임시 폴더에 복사 → 변환 → 가져오기)
+            if all == 0 {
+                let o = others.sorted { $0.value > $1.value }.prefix(6).map { "\($0.key.isEmpty ? "확장자 없음" : "." + $0.key) \($0.value)개" }.joined(separator: ", ")
+                self.note("선택한 폴더에서 PDF · GoodNotes 문서 · 압축 파일(zip)을 찾지 못했습니다." + (o.isEmpty ? "" : " (들어 있는 파일: \(o))"))
+                return
+            }
+            // 2) 하나씩
             var n = 0
+            let stats = ZipStats()
             for f in pdfs { n += 1; self.say("\(n) / \(all)  \(f.rel)"); emit(f.url, f.rel, false) }
             for d in docs {
                 n += 1
                 let relPDF = ((d.rel as NSString).deletingPathExtension) + ".pdf"
-                if ImportModel.alreadyImported(relPDF) {
-                    DispatchQueue.main.async { self.skipped += 1 }
-                    continue
-                }
+                if ImportModel.alreadyImported(relPDF) { DispatchQueue.main.async { self.skipped += 1 }; continue }
                 self.say("\(n) / \(all)  \(d.rel)")
                 autoreleasepool { self.convertCopy(of: d.url, rel: d.rel, work: work, emit: emit) }
             }
+            for z in zips {
+                n += 1
+                let parent = ImportModel.safeParts(z.rel).dropLast()
+                // "이름.goodnotes.zip"은 한 문서: 이미 가져왔으면 압축을 열지 않고 건너뜁니다
+                let lower = z.url.lastPathComponent.lowercased()
+                if lower.hasSuffix(".goodnotes.zip") {
+                    let title = String(z.url.lastPathComponent.dropLast(".goodnotes.zip".count))
+                    let relPDF = (Array(parent) + [title + ".pdf"]).joined(separator: "/")
+                    if ImportModel.alreadyImported(relPDF) { DispatchQueue.main.async { self.skipped += 1 }; continue }
+                }
+                self.say("\(n) / \(all)  \(z.rel)")
+                autoreleasepool {
+                    self.processZip(z.url, prefix: ImportModel.zipPrefix(Array(parent), z.url.lastPathComponent), work: work, depth: 0, stats: stats, emit: emit)
+                }
+            }
+            if stats.archives > 0 { self.report(title: "압축 파일 \(stats.archives)개", stats) }
         }
     }
 
     /// 지난번에 가져와 같은 이름으로 이미 있는 파일인지
     static func alreadyImported(_ relPDF: String) -> Bool {
         FileManager.default.fileExists(atPath: Library.folder.appendingPathComponent(ImportModel.folderName).appendingPathComponent(relPDF).path)
+    }
+
+    /// 압축 파일 안의 내용이 놓일 폴더: "이름.goodnotes.zip"은 문서 하나라 이름을 폴더로 쓰지 않고, 그 밖의 zip은 이름이 폴더가 됩니다
+    static func zipPrefix(_ parent: [String], _ fileName: String) -> [String] {
+        let base = (fileName as NSString).deletingPathExtension
+        return base.lowercased().hasSuffix(".goodnotes") ? parent : parent + [base]
     }
 
     /// PDF 파일, .goodnotes 문서, 압축 파일(.zip). 압축 파일은 문서 하나씩 풀어 변환하고 바로 지웁니다(2GB가 넘어도 임시 공간을 적게 씁니다).
@@ -102,20 +148,41 @@ final class ImportModel: ObservableObject {
             for (u, s) in scopes where s { u.stopAccessingSecurityScopedResource() }
             try? FileManager.default.removeItem(at: work)
         }) { [weak self] emit in
+            guard let self else { return }
+            let stats = ZipStats()
             for f in files {
                 switch f.pathExtension.lowercased() {
                 case "pdf": emit(f, f.lastPathComponent, false)
-                case "goodnotes": self?.convertCopy(of: f, rel: f.lastPathComponent, work: work, emit: emit)
-                case "zip": self?.processZip(f, work: work, emit: emit)
+                case "goodnotes": self.convertCopy(of: f, rel: f.lastPathComponent, work: work, emit: emit)
+                case "zip":
+                    autoreleasepool { self.processZip(f, prefix: ImportModel.zipPrefix([], f.lastPathComponent), work: work, depth: 0, stats: stats, emit: emit) }
                 default: break
                 }
             }
+            if stats.archives > 0 { self.report(title: files.count == 1 ? files[0].lastPathComponent : "압축 파일 \(stats.archives)개", stats) }
         }
     }
 
     private func say(_ text: String) { DispatchQueue.main.async { self.status = text } }
-    private func note(_ text: String) { DispatchQueue.main.async { self.messages.append(text) } }
+    /// 화면에 알리는 글 (너무 많아지면 줄임)
+    private func note(_ text: String) {
+        DispatchQueue.main.async {
+            if self.messages.count < 40 { self.messages.append(text) }
+            else if self.messages.count == 40 { self.messages.append("…이후 메시지는 줄였습니다") }
+        }
+    }
     private func fail() { DispatchQueue.main.async { self.failed += 1 } }
+
+    /// 압축 처리 요약: 몇 개를 변환했는지, 그 밖의 파일, 문제 (앞의 25개)
+    private func report(title: String, _ stats: ZipStats) {
+        var lines = ["압축 \(stats.archives)개를 열어 문서·PDF \(stats.seen)개 중 GoodNotes 문서 \(stats.converted)개를 변환했습니다 (필기 \(stats.strokes)획)"]
+        if !stats.others.isEmpty {
+            lines.append("그 밖의 파일: " + stats.others.sorted { $0.value > $1.value }.prefix(6).map { "\($0.key.isEmpty ? "확장자 없음" : "." + $0.key) \($0.value)개" }.joined(separator: ", "))
+        }
+        lines.append(contentsOf: stats.problems.prefix(25))
+        if stats.problems.count > 25 { lines.append("…문제 \(stats.problems.count - 25)개 더") }
+        note((["\(title):"] + lines).joined(separator: "\n  "))
+    }
 
     /// .goodnotes(폴더 또는 zip 파일)를 임시 폴더로 복사해 PDF로 바꿉니다. 원본은 그대로 둡니다.
     private func convertCopy(of source: URL, rel: String, work: URL, emit: Emit) {
@@ -138,69 +205,63 @@ final class ImportModel: ObservableObject {
         if !lines.isEmpty { note((["\(rel):"] + lines).joined(separator: "\n  ")) }
     }
 
-    /// zip 하나: 목록을 훑어 GoodNotes 문서별로 묶고, 문서 하나씩 풀어 → 변환 → 지우고 → 가져옵니다
-    private func processZip(_ f: URL, work: URL, emit: Emit) {
+    /// zip 하나: 목록을 훑어 GoodNotes 문서별로 묶고, 문서 하나씩 풀어 → 변환 → 지우고 → 가져옵니다.
+    /// zip 안의 zip(깊이 3까지)도 하나씩 꺼내 같은 방식으로 처리합니다. prefix: 이 zip의 내용이 놓일 폴더 경로
+    private func processZip(_ f: URL, prefix: [String], work: URL, depth: Int, stats: ZipStats, emit: Emit) {
         let fm = FileManager.default
-        let zipName = f.deletingPathExtension().lastPathComponent
-        say("압축 파일 읽는 중… \(f.lastPathComponent)")
         var coordError: NSError?
         NSFileCoordinator().coordinate(readingItemAt: f, options: [], error: &coordError) { u in
             let archive: Archive
             do { archive = try Archive(url: u, accessMode: .read) } catch {
-                note("\(f.lastPathComponent):\n  압축 파일을 열지 못했습니다: \(error.localizedDescription) (\((error as NSError).domain) \((error as NSError).code))")
+                stats.problems.append("\(f.lastPathComponent): 압축 파일을 열지 못했습니다 (\(error.localizedDescription))")
                 fail(); return
             }
-            if let free = try? work.deletingLastPathComponent().resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage,
-               free < 500_000_000 {
-                note("\(f.lastPathComponent):\n  기기의 남은 저장 공간이 \(ByteCountFormatter.string(fromByteCount: Int64(free), countStyle: .file))뿐이라 중단했습니다. 공간을 확보하고 다시 시도하세요.")
+            stats.archives += 1
+            if depth == 0, let free = try? work.deletingLastPathComponent().resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage,
+               free < 300_000_000 {
+                stats.problems.append("\(f.lastPathComponent): 기기의 남은 저장 공간이 \(ByteCountFormatter.string(fromByteCount: Int64(free), countStyle: .file))뿐이라 중단했습니다")
                 fail(); return
             }
-            // 1) 목록: 문서(.goodnotes)별 항목, 따로 있는 PDF, 그 밖의 파일
+            // 1) 목록: 문서(.goodnotes)별 항목, 따로 있는 PDF, 안에 든 zip, 그 밖의 파일
             var order: [String] = []
             var groups: [String: [(entry: Entry, parts: [String])]] = [:]
             var pdfs: [(entry: Entry, parts: [String])] = []
-            var others: [String: Int] = [:]
+            var nested: [(entry: Entry, parts: [String])] = []
             for entry in archive where entry.type == .file {
                 let parts = ImportModel.safeParts(entry.path)
                 guard let last = parts.last else { continue }
                 if parts.contains("__MACOSX") || last.hasPrefix("._") { continue }
+                let ext = (last as NSString).pathExtension.lowercased()
                 if let k = parts.firstIndex(where: { $0.lowercased().hasSuffix(".goodnotes") }) {
                     let key = parts[0...k].joined(separator: "/")
                     if groups[key] == nil { order.append(key) }
                     groups[key, default: []].append((entry, parts))
-                } else if (last as NSString).pathExtension.lowercased() == "pdf" {
+                } else if ext == "pdf" {
                     pdfs.append((entry, parts))
+                } else if ext == "zip" && depth < 3 {
+                    nested.append((entry, parts))
                 } else {
-                    others[(last as NSString).pathExtension.lowercased(), default: 0] += 1
+                    stats.other(ext)
                 }
             }
-            let total = order.count + pdfs.count
-            if total == 0 {
-                let o = others.sorted { $0.value > $1.value }.map { "\($0.key.isEmpty ? "확장자 없음" : "." + $0.key) \($0.value)개" }.joined(separator: ", ")
-                note("\(f.lastPathComponent):\n  가져올 PDF나 GoodNotes 문서가 없습니다" + (o.isEmpty ? "" : " (들어 있는 파일: \(o))"))
-                return
-            }
-            var done = 0, converted = 0, strokes = 0, problems: [String] = []
-            func problem(_ t: String) { problems.append(t) }
+            stats.seen += order.count + pdfs.count
 
             // 2) 따로 있는 PDF
             for (entry, parts) in pdfs {
-                done += 1
-                say("\(done) / \(total)  \(parts.joined(separator: "/"))")
+                say("\(stats.seen)개 중 처리 · \(parts.joined(separator: "/"))")
                 autoreleasepool {
                     let dest = work.appendingPathComponent(UUID().uuidString).appendingPathComponent(parts.last!)
                     do {
                         try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
                         _ = try archive.extract(entry, to: dest)
-                        emit(dest, ([zipName] + parts).joined(separator: "/"), true)
-                    } catch { fail(); problem("\(parts.joined(separator: "/")): \(error.localizedDescription)") }
+                        emit(dest, (prefix + parts).joined(separator: "/"), true)
+                    } catch { fail(); stats.problems.append("\(parts.joined(separator: "/")): \(error.localizedDescription)") }
                 }
             }
             // 3) GoodNotes 문서: 하나씩
             for key in order {
-                done += 1
                 let pkg = ImportModel.safeParts(key)
-                say("\(done) / \(total)  \(key)")
+                say("문서 · \(key)")
                 autoreleasepool {
                     let dir = work.appendingPathComponent(UUID().uuidString)
                     defer { try? fm.removeItem(at: dir) }
@@ -214,32 +275,41 @@ final class ImportModel: ObservableObject {
                     }
                     var r = ZipResult()
                     ImportModel.convertPackage(pkg, in: dir, into: &r)
-                    strokes += r.strokes
+                    stats.strokes += r.strokes
                     if r.converted > 0 {
-                        converted += 1
+                        stats.converted += 1
                         let title = (pkg.last! as NSString).deletingPathExtension
                         let pdf = pkg.dropLast().reduce(dir) { $0.appendingPathComponent($1) }.appendingPathComponent(title + ".pdf")
-                        // 옮기기 전에 dir이 지워지지 않도록 임시 위치로 먼저 옮깁니다
+                        // dir이 지워지기 전에 임시 위치로 먼저 옮깁니다
                         let keep = work.appendingPathComponent(UUID().uuidString + ".pdf")
                         if (try? fm.moveItem(at: pdf, to: keep)) != nil {
-                            let rel = ([zipName] + pkg.dropLast() + [title + ".pdf"]).joined(separator: "/")
-                            emit(keep, rel, true)
-                        } else { fail(); problem("\(key): PDF를 옮기지 못했습니다") }
+                            emit(keep, (prefix + pkg.dropLast() + [title + ".pdf"]).joined(separator: "/"), true)
+                        } else { fail(); stats.problems.append("\(key): PDF를 옮기지 못했습니다") }
                     } else { fail() }
-                    for t in r.notes + r.errors { problem("\(key): \(t)") }
-                    if let e = firstError { problem("\(key): \(e)") }
+                    for t in r.notes + r.errors { stats.problems.append("\(key): \(t)") }
+                    if let e = firstError { stats.problems.append("\(key): \(e)") }
                 }
             }
-            // 4) 요약
-            var lines = ["PDF·문서 \(total)개 중 GoodNotes 문서 \(converted)개를 변환했습니다 (필기 \(strokes)획)"]
-            if !others.isEmpty {
-                lines.append("그 밖의 파일: " + others.sorted { $0.value > $1.value }.prefix(6).map { "\($0.key.isEmpty ? "확장자 없음" : "." + $0.key) \($0.value)개" }.joined(separator: ", "))
+            // 4) 안에 든 zip: 하나씩 꺼내 같은 방식으로
+            for (entry, parts) in nested {
+                autoreleasepool {
+                    let dir = work.appendingPathComponent(UUID().uuidString)
+                    defer { try? fm.removeItem(at: dir) }
+                    let inner = dir.appendingPathComponent(parts.last!)
+                    do {
+                        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                        _ = try archive.extract(entry, to: inner)
+                    } catch { fail(); stats.problems.append("\(parts.joined(separator: "/")): \(error.localizedDescription)"); return }
+                    let childPrefix = ImportModel.zipPrefix(prefix + parts.dropLast(), parts.last!)
+                    say("압축 안의 압축 · \(parts.joined(separator: "/"))")
+                    processZip(inner, prefix: childPrefix, work: work, depth: depth + 1, stats: stats, emit: emit)
+                }
             }
-            lines.append(contentsOf: problems.prefix(25))
-            if problems.count > 25 { lines.append("…문제 \(problems.count - 25)개 더") }
-            note((["\(f.lastPathComponent):"] + lines).joined(separator: "\n  "))
+            if order.isEmpty && pdfs.isEmpty && nested.isEmpty && depth == 0 {
+                stats.problems.append("\(f.lastPathComponent): 가져올 PDF나 GoodNotes 문서가 없습니다")
+            }
         }
-        if let e = coordError { note("\(f.lastPathComponent):\n  읽지 못했습니다: \(e.localizedDescription)"); fail() }
+        if let e = coordError { stats.problems.append("\(f.lastPathComponent): 읽지 못했습니다 (\(e.localizedDescription))"); fail() }
     }
 
     private func start(library: Library, release: @escaping () -> Void, producer: @escaping (@escaping Emit) -> Void) {
@@ -267,6 +337,7 @@ final class ImportModel: ObservableObject {
             try? fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
             defer { try? fm.removeItem(at: tmpDir) }
 
+            var madeNow = Set<String>() // 이번에 만든 것 (같은 이름의 다른 문서를 "이미 가져옴"으로 착각하지 않도록)
             // 파일 하나를 받을 때마다 바로: 해시 → 같은 파일이면 건너뜀 → 라이브러리로 옮김
             let handle: Emit = { url, rel, owned in
                 DispatchQueue.main.async { self.found += 1 }
@@ -279,9 +350,15 @@ final class ImportModel: ObservableObject {
                     NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordError) { u in
                         do { try fm.copyItem(at: u, to: tmp) } catch { copyError = error }
                     }
-                    if coordError != nil || copyError != nil { self.fail(); try? fm.removeItem(at: tmp); return }
+                    if let e = coordError ?? copyError { self.note("\(rel): 읽지 못했습니다 — \(e.localizedDescription)"); self.fail(); try? fm.removeItem(at: tmp); return }
                 }
-                guard let h = ImportModel.hash(tmp) else { self.fail(); try? fm.removeItem(at: tmp); return }
+                guard let h = ImportModel.hash(tmp) else { self.note("\(rel): 파일을 읽지 못했습니다"); self.fail(); try? fm.removeItem(at: tmp); return }
+                // 변환해서 만든 파일이 지난번에 가져온 자리에 이미 있으면 다시 만들지 않습니다(변환 결과는 매번 조금씩 달라 해시로는 같은 파일로 안 보입니다)
+                if owned, !madeNow.contains(rel), ImportModel.alreadyImported(rel) {
+                    DispatchQueue.main.async { self.skipped += 1 }
+                    try? fm.removeItem(at: tmp)
+                    return
+                }
                 if byHash[h] != nil {
                     DispatchQueue.main.async { self.duplicates += 1 }
                     try? fm.removeItem(at: tmp)
@@ -292,9 +369,10 @@ final class ImportModel: ObservableObject {
                     try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
                     try fm.moveItem(at: tmp, to: dest)
                 } catch {
-                    self.fail(); try? fm.removeItem(at: tmp)
+                    self.note("\(rel): 저장하지 못했습니다 — \(error.localizedDescription)"); self.fail(); try? fm.removeItem(at: tmp)
                     return
                 }
+                madeNow.insert(rel)
                 let key = ImportModel.key(((rel as NSString).lastPathComponent as NSString).deletingPathExtension)
                 if let other = byName[key], other.hash != h {
                     let pair = ImportModel.pair(new: dest, existing: other.url)
