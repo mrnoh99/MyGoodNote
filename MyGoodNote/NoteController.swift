@@ -122,6 +122,11 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
     private var pdfTopC: NSLayoutConstraint?
     private var zoomHeightStart: CGFloat = 330
     private var movingText: (item: ImportedInkView.TextItem, start: CGPoint, moved: Bool)?
+    private enum LassoMode { case none, drawing, moving }
+    private var lassoMode = LassoMode.none
+    private var lassoStart = CGPoint.zero
+    private var lassoPoints: [CGPoint] = []
+    private var inkSelection: (id: ObjectIdentifier, idx: Set<Int>)?
     private var dirty = false
     /// a change the quick save cannot write (pages added, moved, turned or deleted, bookmarks, text marks, text boxes)
     private var structural = false
@@ -1631,7 +1636,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
     /// Only the strokes drawn in the view change here; the page's annotations are made to match at the save
     @objc private func eraseOwnInk(_ g: UILongPressGestureRecognizer) {
         switch g.state {
-        case .ended, .cancelled, .failed: pdfScroll?.isScrollEnabled = true; return
+        case .ended, .cancelled, .failed: pdfScroll?.isScrollEnabled = true; if zoomView != nil { zoomView?.refresh() }; return
         case .began: if tool == .eraser { pdfScroll?.isScrollEnabled = false }
         case .changed: break
         default: return
@@ -1678,6 +1683,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
             markDirty(structural: false)
         }
         guard changed else { return }
+        inkSelection = nil; v.selection = []
         v.strokes = result
         ownInkModel[id] = result
         ownInkEdited.insert(id)
@@ -1764,9 +1770,56 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         let p = g.location(in: c)
         switch g.state {
         case .began:
-            guard tool == .lasso, let hit = ownTexts[id]?.last(where: { $0.rect.contains(p) }) else { movingText = nil; return }
+            movingText = nil; lassoMode = .none
+            guard tool == .lasso else { return }
+            guard let hit = ownTexts[id]?.last(where: { $0.rect.contains(p) }) else {
+                // not on a text box: the page's own strokes — drag the chosen ones, or draw a lasso round some
+                guard let v = importedViews[ObjectIdentifier(c)] else { return }
+                lassoStart = p
+                if let sel = inkSelection, sel.id == id, selectionRect(sel.idx, in: v).insetBy(dx: -14, dy: -14).contains(p) {
+                    lassoMode = .moving
+                } else {
+                    inkSelection = nil; v.selection = []
+                    lassoMode = .drawing; lassoPoints = [p]
+                }
+                pdfScroll?.isScrollEnabled = false
+                return
+            }
             movingText = (hit, p, false)
             pdfScroll?.isScrollEnabled = false
+        case .changed where lassoMode != .none:
+            guard let v = importedViews[ObjectIdentifier(c)] else { return }
+            if lassoMode == .drawing { lassoPoints.append(p); v.lassoPath = lassoPoints }
+            else { v.selectionOffset = CGPoint(x: p.x - lassoStart.x, y: p.y - lassoStart.y) }
+        case .ended where lassoMode != .none, .cancelled where lassoMode != .none, .failed where lassoMode != .none:
+            pdfScroll?.isScrollEnabled = true
+            let mode = lassoMode; lassoMode = .none
+            guard let v = importedViews[ObjectIdentifier(c)] else { return }
+            let ok = g.state == .ended
+            if mode == .drawing {
+                v.lassoPath = []
+                guard ok, lassoPoints.count > 4 else { return }
+                let chosen = Set(v.strokes.enumerated().filter { e in
+                    let s = e.element
+                    let inside = s.points.filter { Self.inside($0, polygon: lassoPoints) }.count
+                    return !s.points.isEmpty && inside * 2 >= s.points.count
+                }.map { $0.offset })
+                if !chosen.isEmpty { inkSelection = (id, chosen); v.selection = chosen }
+            } else if let sel = inkSelection {
+                let dx = p.x - lassoStart.x, dy = p.y - lassoStart.y
+                v.selectionOffset = .zero
+                if ok, hypot(dx, dy) > 4 {
+                    var all = v.strokes
+                    for i in sel.idx where i < all.count {
+                        let s = all[i]
+                        all[i] = ImportedInkView.Stroke(points: s.points.map { CGPoint(x: $0.x + dx, y: $0.y + dy) }, width: s.width, color: s.color, marker: s.marker)
+                    }
+                    v.strokes = all; ownInkModel[id] = all; ownInkEdited.insert(id)
+                    markDirty(structural: false); zoomView?.refresh()
+                } else if ok {
+                    selectionMenu(sel, page: page, view: v, at: g.location(in: pdfView))
+                }
+            }
         case .changed:
             guard var m = movingText, let v = importedViews[ObjectIdentifier(c)] else { return }
             let dx = p.x - m.start.x, dy = p.y - m.start.y
@@ -1792,6 +1845,52 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
             if let c = canvases[id] { refreshOwnView(c, page) }
         default: break
         }
+    }
+
+    private func selectionRect(_ idx: Set<Int>, in v: ImportedInkView) -> CGRect {
+        var r = CGRect.null
+        for i in idx where i < v.strokes.count { for q in v.strokes[i].points { r = r.union(CGRect(x: q.x, y: q.y, width: 0, height: 0)) } }
+        return r
+    }
+
+    private static func inside(_ p: CGPoint, polygon: [CGPoint]) -> Bool {
+        var c = false
+        var j = polygon.count - 1
+        for i in 0..<polygon.count {
+            let a = polygon[i], b = polygon[j]
+            if (a.y > p.y) != (b.y > p.y), p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x { c.toggle() }
+            j = i
+        }
+        return c
+    }
+
+    /// a tap on the chosen strokes: delete, copy, or let go
+    private func selectionMenu(_ sel: (id: ObjectIdentifier, idx: Set<Int>), page: PDFPage, view v: ImportedInkView, at pt: CGPoint) {
+        let sheet = UIAlertController(title: nil, message: "선택한 필기 \(sel.idx.count)획", preferredStyle: .actionSheet)
+        sheet.addAction(UIAlertAction(title: "삭제", style: .destructive) { [weak self] _ in
+            guard let self else { return }
+            let rest = v.strokes.enumerated().filter { !sel.idx.contains($0.offset) }.map { $0.element }
+            self.inkSelection = nil; v.selection = []
+            v.strokes = rest; self.ownInkModel[sel.id] = rest; self.ownInkEdited.insert(sel.id)
+            self.markDirty(structural: false); self.zoomView?.refresh()
+        })
+        sheet.addAction(UIAlertAction(title: "복제", style: .default) { [weak self] _ in
+            guard let self else { return }
+            var all = v.strokes
+            let n = all.count
+            for i in sel.idx.sorted() where i < n {
+                let s = all[i]
+                all.append(ImportedInkView.Stroke(points: s.points.map { CGPoint(x: $0.x + 16, y: $0.y + 16) }, width: s.width, color: s.color, marker: s.marker))
+            }
+            v.strokes = all; self.ownInkModel[sel.id] = all; self.ownInkEdited.insert(sel.id)
+            let added = Set(n..<all.count)
+            self.inkSelection = (sel.id, added); v.selection = added
+            self.markDirty(structural: false); self.zoomView?.refresh()
+        })
+        sheet.addAction(UIAlertAction(title: "선택 해제", style: .cancel) { [weak self] _ in self?.inkSelection = nil; v.selection = [] })
+        sheet.popoverPresentationController?.sourceView = pdfView
+        sheet.popoverPresentationController?.sourceRect = CGRect(x: pt.x, y: pt.y, width: 1, height: 1)
+        present(sheet, animated: true)
     }
 
     /// the page's own strokes and text boxes read once from its annotations; the annotations are hidden (they stay in the page so that a save writes them back)
@@ -2113,6 +2212,10 @@ final class ImportedInkView: UIView {
     var strokes: [Stroke] = [] { didSet { setNeedsDisplay() } }
     struct TextItem { let rect: CGRect; let text: String; let font: UIFont; let color: UIColor; let alignment: NSTextAlignment; let annotation: PDFAnnotation }
     var texts: [TextItem] = [] { didSet { setNeedsDisplay() } }
+    /// the lasso: the strokes chosen (by index), how far they are being dragged, and the path being drawn
+    var selection = Set<Int>() { didSet { setNeedsDisplay() } }
+    var selectionOffset = CGPoint.zero { didSet { setNeedsDisplay() } }
+    var lassoPath: [CGPoint] = [] { didSet { setNeedsDisplay() } }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -2127,13 +2230,30 @@ final class ImportedInkView: UIView {
         guard let ctx = UIGraphicsGetCurrentContext() else { return }
         ctx.setLineCap(.round)
         ctx.setLineJoin(.round)
-        for s in strokes where s.points.count >= 2 {
+        var box = CGRect.null
+        for (i, s) in strokes.enumerated() where s.points.count >= 2 {
+            let sel = selection.contains(i)
+            let o = sel ? selectionOffset : .zero
             ctx.setStrokeColor(s.color.withAlphaComponent(s.marker ? 0.4 : 1).cgColor)
             ctx.setLineWidth(s.width)
             ctx.beginPath()
-            ctx.move(to: s.points[0])
-            for q in s.points.dropFirst() { ctx.addLine(to: q) }
+            ctx.move(to: CGPoint(x: s.points[0].x + o.x, y: s.points[0].y + o.y))
+            for q in s.points.dropFirst() { ctx.addLine(to: CGPoint(x: q.x + o.x, y: q.y + o.y)) }
             ctx.strokePath()
+            if sel { for q in s.points { box = box.union(CGRect(x: q.x + o.x, y: q.y + o.y, width: 0, height: 0)) } }
+        }
+        let blue = UIColor.systemBlue
+        if !box.isNull {
+            ctx.setStrokeColor(blue.cgColor); ctx.setLineWidth(1.2); ctx.setLineDash(phase: 0, lengths: [5, 4])
+            ctx.stroke(box.insetBy(dx: -6, dy: -6))
+            ctx.setLineDash(phase: 0, lengths: [])
+        }
+        if lassoPath.count >= 2 {
+            ctx.setStrokeColor(blue.cgColor); ctx.setLineWidth(1.5); ctx.setLineDash(phase: 0, lengths: [6, 4])
+            ctx.beginPath(); ctx.move(to: lassoPath[0])
+            for q in lassoPath.dropFirst() { ctx.addLine(to: q) }
+            ctx.strokePath()
+            ctx.setLineDash(phase: 0, lengths: [])
         }
         for t in texts {
             let para = NSMutableParagraphStyle()

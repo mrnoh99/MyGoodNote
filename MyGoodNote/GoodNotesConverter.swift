@@ -176,6 +176,7 @@ enum GoodNotesConverter {
                     if ink.images.count > placed { unsupported["이미지 읽기 실패", default: 0] += ink.images.count - placed }
                     if let np { src.removePage(at: idx); src.insert(np, at: idx); p = np; r.images += placed }
                 }
+                if p.rotation != 0, !ink.strokes.isEmpty || !ink.texts.isEmpty, let np = independentCopy(of: p) { src.removePage(at: idx); src.insert(np, at: idx); p = np } // 돌린 쪽은 돌린 모양 그대로 다시 그려 필기 좌표를 맞춤
                 if firstInkIdx == nil, ink.strokes.contains(where: { $0.points.count >= 2 }) { firstInkIdx = idx }
                 r.strokes += addInk(ink.strokes, to: p); r.texts += addTexts(ink.texts, to: p)
             }
@@ -214,6 +215,7 @@ enum GoodNotesConverter {
                     if im.count > placed { unsupported["이미지 읽기 실패", default: 0] += im.count - placed }
                     if let np { target = np; r.images += placed }
                 }
+                if target.rotation != 0, let k = ink, !k.strokes.isEmpty || !k.texts.isEmpty, let np = independentCopy(of: target) { target = np }
                 doc.insert(target, at: doc.pageCount)
                 if let ink {
                     if firstInkIdx == nil, ink.strokes.contains(where: { $0.points.count >= 2 }) { firstInkIdx = idx }

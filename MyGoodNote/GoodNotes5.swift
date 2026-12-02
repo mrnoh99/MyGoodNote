@@ -137,6 +137,7 @@ extension GoodNotesConverter {
                     if pl.images.count > placed { unsupported["이미지 읽기 실패", default: 0] += pl.images.count - placed }
                     if let np { src.removePage(at: i); src.insert(np, at: i); p = np; r.images += placed }
                 }
+                if p.rotation != 0, !pl.ink.isEmpty, let np = independentCopy(of: p) { src.removePage(at: i); src.insert(np, at: i); p = np } // 돌린 쪽: 필기 좌표가 맞도록 돌린 모양 그대로 다시 그림
                 r.strokes += addInk(pl.ink, to: p, canvasWidth: pl.width)
             }
             doc = src
@@ -163,6 +164,7 @@ extension GoodNotesConverter {
                     if pl.images.count > placed { unsupported["이미지 읽기 실패", default: 0] += pl.images.count - placed }
                     if let np { target = np; r.images += placed }
                 }
+                if target.rotation != 0, !pl.ink.isEmpty, let np = independentCopy(of: target) { target = np }
                 doc.insert(target, at: doc.pageCount)
                 r.strokes += addInk(pl.ink, to: target, canvasWidth: pl.width)
             }
