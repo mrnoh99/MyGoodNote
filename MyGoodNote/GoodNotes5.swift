@@ -121,7 +121,10 @@ extension GoodNotesConverter {
         // 큰 PDF: 필기·그림이 없고 쪽 구성이 그대로면 원본 파일을 그냥 복사 (PDFKit으로 열지 않음). 아니면 그제서야 엽니다.
         if let first = plans.first?.big, plans.allSatisfy({ $0.big == first }) {
             let u = attachmentURL(first)
-            if plans.allSatisfy({ $0.ink.isEmpty && $0.images.isEmpty }), plans.enumerated().allSatisfy({ $0.element.index == $0.offset }), cgDocs[first]?.numberOfPages == plans.count {
+            if plans.enumerated().allSatisfy({ $0.element.index == $0.offset }), cgDocs[first]?.numberOfPages == plans.count {
+                // 필기가 있어도: 이렇게 큰 PDF는 PDFKit이 열다가 앱이 죽으므로 원본만 가져오고, 옮기지 못한 필기는 알림
+                let lost = plans.reduce(0) { $0 + $1.ink.count }, lostImg = plans.reduce(0) { $0 + $1.images.count }
+                if lost + lostImg > 0 { r.notes.append("PDF가 너무 커서(\(ByteCountFormatter.string(fromByteCount: Int64((try? fm.attributesOfItem(atPath: u.path)[.size] as? Int) ?? 0), countStyle: .file))) 필기 \(lost)획, 이미지 \(lostImg)개는 옮기지 못했습니다. 원본 PDF만 가져옵니다.") }
                 stepHandler("큰 원본 PDF 복사 중 (\(plans.count)쪽)")
                 try? fm.removeItem(at: out)
                 do { try fm.copyItem(at: u, to: out) } catch {
