@@ -1,5 +1,6 @@
 import PDFKit
 import SwiftUI
+import PhotosUI
 import ZIPFoundation
 import UniformTypeIdentifiers
 
@@ -278,6 +279,10 @@ struct DocumentsTab: View {
     @State private var creating = false
     @State private var naming = false
     @State private var folderName = ""
+    @State private var pickingImages = false
+    @State private var imageItems: [PhotosPickerItem] = []
+    @State private var scanning = false
+    @State private var shooting = false
 
     private var dir: URL { path.last ?? Library.folder }
 
@@ -347,6 +352,26 @@ struct DocumentsTab: View {
             }
         }
         .sheet(isPresented: $creating) { NewNoteSheet(dir: dir) }
+        .photosPicker(isPresented: $pickingImages, selection: $imageItems, matching: .images)
+        .onChange(of: imageItems) { items in
+            guard !items.isEmpty else { return }
+            imageItems = []
+            Task {
+                var imgs: [UIImage] = []
+                for it in items { if let d = try? await it.loadTransferable(type: Data.self), let i = UIImage(data: d) { imgs.append(i) } }
+                if let n = library.newNote(from: imgs, name: Library.stamp("이미지"), in: dir) { ui.open(n, library) } else { ui.message = "이미지를 가져오지 못했습니다" }
+            }
+        }
+        .fullScreenCover(isPresented: $scanning) {
+            DocumentScanner { imgs in
+                if let n = library.newNote(from: imgs, name: Library.stamp("스캔"), in: dir) { ui.open(n, library) }
+            }.ignoresSafeArea()
+        }
+        .fullScreenCover(isPresented: $shooting) {
+            CameraPicker { img in
+                if let img, let n = library.newNote(from: [img], name: Library.stamp("사진"), in: dir) { ui.open(n, library) }
+            }.ignoresSafeArea()
+        }
         .alert("새 폴더", isPresented: $naming) {
             TextField("이름", text: $folderName)
             Button("만들기") { library.newFolder(folderName, in: dir) }
@@ -356,12 +381,22 @@ struct DocumentsTab: View {
 
     private var newRow: some View {
         Menu {
-            Button { creating = true } label: { Label("노트", systemImage: "square.and.pencil") }
-            Toggle(isOn: $importOverwrite) { Label("이미 가져온 문서도 다시 변환해서 덮어쓰기", systemImage: "arrow.triangle.2.circlepath") }
-            Button { ui.openImport(.folder) } label: { Label("폴더 가져오기", systemImage: "square.and.arrow.down.on.square") }
-            Button { ui.openImport(.files) } label: { Label("파일 가져오기 (PDF · zip)", systemImage: "doc.zipper") }
-            Button { picking = true } label: { Label("PDF 한 개 가져오기", systemImage: "doc.badge.plus") }
-            Button { folderName = ""; naming = true } label: { Label("폴더", systemImage: "folder.badge.plus") }
+            // GoodNotes' order: 노트북 · 스터디 세트 · 폴더 · 이미지 · 문서 스캔 · 사진 찍기 · 불러오기 · QuickNote
+            Button { creating = true } label: { Label("노트북", systemImage: "book.closed") }
+            Button {} label: { Label("스터디 세트 (준비 중)", systemImage: "rectangle.on.rectangle") }.disabled(true)
+            Button { folderName = ""; naming = true } label: { Label("폴더", systemImage: "folder") }
+            Button { pickingImages = true } label: { Label("이미지", systemImage: "photo") }
+            Button { scanning = true } label: { Label("문서 스캔", systemImage: "doc.viewfinder") }
+            Button { shooting = true } label: { Label("사진 찍기", systemImage: "camera") }
+            Menu {
+                Toggle(isOn: $importOverwrite) { Label("이미 가져온 문서도 다시 변환해서 덮어쓰기", systemImage: "arrow.triangle.2.circlepath") }
+                Button { ui.openImport(.folder) } label: { Label("폴더 가져오기", systemImage: "square.and.arrow.down.on.square") }
+                Button { ui.openImport(.files) } label: { Label("파일 가져오기 (PDF · zip)", systemImage: "doc.zipper") }
+                Button { picking = true } label: { Label("PDF 한 개 가져오기", systemImage: "doc.badge.plus") }
+            } label: { Label("불러오기", systemImage: "square.and.arrow.down") }
+            Button {
+                if let n = library.newNotebook(paper: .plain, landscape: false, in: dir, name: Library.stamp("QuickNote")) { ui.open(n, library) }
+            } label: { Label("QuickNote", systemImage: "square.and.pencil") }
         } label: {
             HStack(spacing: 16) {
                 Image(systemName: "plus").font(.system(size: 30, weight: .medium)).frame(width: 88, height: 104)
