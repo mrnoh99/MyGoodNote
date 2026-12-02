@@ -1,5 +1,6 @@
 import PDFKit
 import SwiftUI
+import ZIPFoundation
 import UniformTypeIdentifiers
 
 @main
@@ -57,6 +58,33 @@ final class LibraryUI: ObservableObject {
     func select(_ url: URL) { if let n = tabs.first(where: { $0.url == url }) { active = n } }
 
     /// a note that was renamed or deleted is no longer the tab's file
+    /// a note goes out as the PDF it is, a folder as a zip of what is in it: the system's share sheet (AirDrop, Files, mail …)
+    func export(_ n: NoteItem) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            var out = n.url
+            if n.isFolder {
+                let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("export-\(UUID().uuidString)")
+                try? FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+                let zip = tmp.appendingPathComponent(n.title + ".zip")
+                do { try FileManager.default.zipItem(at: n.url, to: zip, shouldKeepParent: true) } catch {
+                    DispatchQueue.main.async { self.message = "내보내지 못했습니다: \(error.localizedDescription)" }
+                    return
+                }
+                out = zip
+            }
+            DispatchQueue.main.async {
+                guard let root = UIApplication.shared.connectedScenes.compactMap({ ($0 as? UIWindowScene)?.keyWindow }).first?.rootViewController else { return }
+                var top = root
+                while let p = top.presentedViewController { top = p }
+                let vc = UIActivityViewController(activityItems: [out], applicationActivities: nil)
+                vc.popoverPresentationController?.sourceView = top.view
+                vc.popoverPresentationController?.sourceRect = CGRect(x: top.view.bounds.midX, y: top.view.bounds.midY, width: 1, height: 1)
+                vc.popoverPresentationController?.permittedArrowDirections = []
+                top.present(vc, animated: true)
+            }
+        }
+    }
+
     func forget(_ n: NoteItem) { tabs.removeAll { $0.url == n.url || $0.url.path.hasPrefix(n.url.path + "/") }; if let a = active, !tabs.contains(a) { active = tabs.first; if active == nil { showEditor = false } } }
 }
 
@@ -200,10 +228,10 @@ struct ItemMenu: View {
             Button { library.toggleFavorite(item) } label: {
                 Label(library.favorites.contains(item.rel) ? "즐겨찾기 해제" : "즐겨찾기", systemImage: "star")
             }
-            ShareLink(item: item.url) { Label("공유", systemImage: "square.and.arrow.up") }
         }
         Button { ui.newName = item.title; ui.renaming = item } label: { Label("이름 바꾸기", systemImage: "pencil") }
         Button { ui.moving = item } label: { Label("이동", systemImage: "folder") }
+        Button { ui.export(item) } label: { Label("내보내기", systemImage: "square.and.arrow.up") }
         Button(role: .destructive) { ui.forget(item); library.delete(item) } label: { Label("지우기", systemImage: "trash") }
     }
 }
@@ -358,6 +386,7 @@ struct DocumentsTab: View {
                         }
                         Spacer()
                     }
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 Menu { ItemMenu(item: n) } label: { Image(systemName: "chevron.down").font(.system(size: 20, weight: .medium)).frame(width: 44, height: 44) }
@@ -366,7 +395,7 @@ struct DocumentsTab: View {
                         Image(systemName: library.favorites.contains(n.rel) ? "star.fill" : "star").font(.system(size: 22)).frame(width: 44, height: 44)
                     }
                 }
-                if n.isFolder { Image(systemName: "chevron.right").font(.system(size: 18)).foregroundStyle(.secondary).frame(width: 44) }
+                if n.isFolder { Image(systemName: "chevron.right").font(.system(size: 18)).foregroundStyle(.secondary).frame(width: 44, height: 44).contentShape(Rectangle()).onTapGesture { tap(n) } }
             }
             .foregroundStyle(accent)
             .padding(.vertical, 10)
