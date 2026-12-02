@@ -241,7 +241,7 @@ struct ItemMenu: View {
         Button { ui.newName = item.title; ui.renaming = item } label: { Label("이름 바꾸기", systemImage: "pencil") }
         Button { ui.moving = item } label: { Label("이동", systemImage: "folder") }
         Button { ui.export(item) } label: { Label("내보내기", systemImage: "square.and.arrow.up") }
-        Button(role: .destructive) { ui.forget(item); library.delete(item) } label: { Label("지우기", systemImage: "trash") }
+        Button(role: .destructive) { ui.forget(item); if !library.delete(item) { ui.message = "휴지통으로 옮기지 못했습니다" } } label: { Label("지우기", systemImage: "trash") }
     }
 }
 
@@ -336,7 +336,7 @@ struct DocumentsTab: View {
                 actionButton("보내기", "square.and.arrow.up") { ui.export(chosen) }
                 actionButton("복제", "plus.square.on.square") { for n in chosen { library.duplicate(n) }; selected = [] }
                 actionButton("이동", "folder") { ui.movingGroup = MoveGroup(items: chosen); selected = [] }
-                actionButton("휴지통", "trash") { for n in chosen { ui.forget(n); library.delete(n) }; selected = [] }
+                actionButton("휴지통", "trash") { for n in chosen { ui.forget(n); if !library.delete(n) { ui.message = "휴지통으로 옮기지 못했습니다" } }; selected = [] }
             }
         }
     }

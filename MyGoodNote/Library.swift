@@ -176,7 +176,8 @@ final class Library: ObservableObject {
 
     // MARK: 휴지통: a deleted note goes into the hidden ".Trash" folder (with where it came from) until it is restored or the trash is emptied
 
-    static var trashFolder: URL { Library.folder.appendingPathComponent(".Trash") }
+    /// on the device (the iCloud folder does not keep hidden folders reliably)
+    static var trashFolder: URL { Library.localFolder.appendingPathComponent(".Trash") }
     private var trashOrigins: [String: String] {
         get { (defaults.dictionary(forKey: "trashOrigins") as? [String: String]) ?? [:] }
         set { defaults.set(newValue, forKey: "trashOrigins") }
@@ -187,17 +188,23 @@ final class Library: ObservableObject {
         return contents(of: Library.trashFolder)
     }
 
-    func delete(_ n: NoteItem) {
+    /// into the trash; false (and nothing deleted) if it could not be moved there
+    @discardableResult
+    func delete(_ n: NoteItem) -> Bool {
         let fm = FileManager.default
-        try? fm.createDirectory(at: Library.trashFolder, withIntermediateDirectories: true)
-        let dest = freeURL(n.isFolder ? n.title : n.title, in: Library.trashFolder, ext: n.isFolder ? "" : "pdf")
+        do { try fm.createDirectory(at: Library.trashFolder, withIntermediateDirectories: true) } catch { return false }
+        let dest = freeURL(n.title, in: Library.trashFolder, ext: n.isFolder ? "" : "pdf")
         do {
             try fm.moveItem(at: n.url, to: dest)
-            var o = trashOrigins
-            o[dest.lastPathComponent] = n.rel
-            trashOrigins = o
-        } catch { try? fm.removeItem(at: n.url) }
+        } catch {
+            // across the iCloud folder and the device: copy, then take the original away
+            do { try fm.copyItem(at: n.url, to: dest); try fm.removeItem(at: n.url) } catch { try? fm.removeItem(at: dest); return false }
+        }
+        var o = trashOrigins
+        o[dest.lastPathComponent] = n.rel
+        trashOrigins = o
         forgetNote(n)
+        return true
     }
 
     private func forgetNote(_ n: NoteItem) {
@@ -273,8 +280,23 @@ final class Library: ObservableObject {
 
     func thumbnail(_ item: NoteItem) -> UIImage? {
         if let t = thumbs.object(forKey: item.url as NSURL) { return t }
-        guard let doc = PDFDocument(url: item.url), let page = doc.page(at: 0) else { return nil }
-        let t = page.thumbnail(of: CGSize(width: 300, height: 400), for: .cropBox)
+        // the light reader (not PDFKit, which reads a big file whole and can bring the app down): only the first page is drawn
+        guard let doc = CGPDFDocument(item.url as CFURL), let page = doc.page(at: 1) else { return nil }
+        var box = page.getBoxRect(.cropBox)
+        let rot = page.rotationAngle
+        if rot % 180 != 0 { box = CGRect(x: 0, y: 0, width: box.height, height: box.width) }
+        guard box.width > 0, box.height > 0 else { return nil }
+        let k = min(300 / box.width, 400 / box.height)
+        let size = CGSize(width: box.width * k, height: box.height * k)
+        let t = UIGraphicsImageRenderer(size: size).image { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(origin: .zero, size: size))
+            let g = ctx.cgContext
+            g.translateBy(x: 0, y: size.height)
+            g.scaleBy(x: 1, y: -1)
+            g.concatenate(page.getDrawingTransform(.cropBox, rect: CGRect(origin: .zero, size: size), rotate: 0, preserveAspectRatio: true))
+            g.drawPDFPage(page)
+        }
         thumbs.setObject(t, forKey: item.url as NSURL)
         return t
     }

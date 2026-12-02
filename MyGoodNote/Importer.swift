@@ -91,7 +91,7 @@ final class ImportModel: ObservableObject {
 
     static let folderName = "GoodNotes 가져옴"
     /// 진단에 찍어 어느 빌드인지 알아보기 위한 표식 (기능을 바꿀 때마다 올립니다)
-    static let buildTag = "r56 새로 쓴 글씨도 선명하게"
+    static let buildTag = "r57 큰 파일 표지는 가볍게·휴지통 보강"
 
     /// 가져올 파일 하나를 넘겨주는 함수: (파일, 가져온 뒤의 상대 경로, 이 앱이 만든 임시 파일인지)
     typealias Emit = (_ url: URL, _ rel: String, _ owned: Bool) -> Void
@@ -589,7 +589,7 @@ final class ImportModel: ObservableObject {
 
     private static func pair(new: URL, existing: URL) -> DupePair {
         func info(_ u: URL) -> (Int, Int) {
-            (PDFDocument(url: u)?.pageCount ?? 0, (try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? Int) ?? 0)
+            (CGPDFDocument(u as CFURL)?.numberOfPages ?? 0, (try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? Int) ?? 0)
         }
         let a = info(new), b = info(existing)
         return DupePair(title: new.deletingPathExtension().lastPathComponent, new: new, existing: existing,
