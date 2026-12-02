@@ -18,6 +18,25 @@ final class ZoomWritingView: UIView, PKCanvasViewDelegate {
     /// the frame moved: the page draws it
     var windowChanged: (CGRect) -> Void = { _ in }
     var onClose: () -> Void = {}
+    /// the eraser: the point on the page (page points) and how far it reaches there
+    var onErase: (CGPoint, CGFloat) -> Void = { _, _ in }
+    var eraserOn = false { didSet { eraser.isEnabled = eraserOn } }
+    var eraserSize: CGFloat = 22
+    private lazy var eraser: UILongPressGestureRecognizer = {
+        let g = UILongPressGestureRecognizer(target: self, action: #selector(erased(_:)))
+        g.minimumPressDuration = 0
+        g.allowableMovement = .greatestFiniteMagnitude
+        g.cancelsTouchesInView = false
+        g.isEnabled = false
+        return g
+    }()
+    @objc private func erased(_ g: UILongPressGestureRecognizer) {
+        guard eraserOn, g.state == .began || g.state == .changed, canvas.bounds.width > 0, zoomRect.width > 0 else { return }
+        let q = g.location(in: canvas)
+        guard canvas.bounds.contains(q) else { return }
+        let k = canvas.bounds.width / zoomRect.width
+        onErase(CGPoint(x: zoomRect.minX + q.x / k, y: zoomRect.minY + q.y / k), eraserSize / 2 / k)
+    }
     /// the grip on the bar dragged: the strip's height changes (vertical move of the finger, and the state of the drag)
     var onResize: (CGFloat, UIGestureRecognizer.State) -> Void = { _, _ in }
     /// the button on the bar: the strip goes to the other edge of the screen (top or bottom)
@@ -47,6 +66,7 @@ final class ZoomWritingView: UIView, PKCanvasViewDelegate {
         canvas.isOpaque = false
         canvas.isScrollEnabled = false
         canvas.delegate = self
+        addGestureRecognizer(eraser)
         addSubview(bar); addSubview(background); addSubview(canvas)
         NSLayoutConstraint.activate([
             bar.topAnchor.constraint(equalTo: topAnchor), bar.leadingAnchor.constraint(equalTo: leadingAnchor),

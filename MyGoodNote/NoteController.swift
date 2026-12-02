@@ -175,6 +175,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         pdfView.displayMode = .singlePageContinuous
         pdfView.displayDirection = .vertical
         pdfView.pageShadowsEnabled = true
+        bakeRotations(doc)
         pdfView.document = doc
         pdfView.autoScales = true
         pdfView.maxScaleFactor = 8
@@ -667,6 +668,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         let scale = pdfView.scaleFactor, auto = pdfView.autoScales
         canvases.removeAll(); drawings.removeAll(); taken.removeAll(); inkChanged.removeAll(); canvasPage.removeAll(); settled.removeAll(); hiddenInk.removeAll(); importedViews.removeAll(); ownInkModel.removeAll(); ownInkEdited.removeAll(); hiddenText.removeAll(); ownTexts.removeAll(); ownParsed.removeAll(); deletedTexts.removeAll()
         structural = false
+        bakeRotations(next)
         doc = next
         pdfView.document = next
         if !auto { pdfView.scaleFactor = scale }
@@ -725,6 +727,9 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         textTap.isEnabled = writing && tool == .text
         laser.isHidden = tool != .laser
         zoomView?.canvas.tool = (tool == .marker) ? currentPKTool() : PKInkingTool(.pen, color: penColor, width: penWidth * 1.6)
+        zoomView?.eraserOn = writing && tool == .eraser
+        zoomView?.eraserSize = eraserSize
+        zoomView?.canvas.isUserInteractionEnabled = !(writing && tool == .eraser) // the eraser works on the page's strokes by a gesture of its own
         zoomView?.canvas.drawingPolicy = pencilOnly ? .pencilOnly : .anyInput
         zoomButton.configuration?.background.backgroundColor = zoomView != nil ? UIColor(white: 1, alpha: 0.2) : .clear
         for (k, b) in toolButtons {
@@ -773,6 +778,11 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
             } else { self.zoomFrame.removeFromSuperview() }
         }
         z.onClose = { [weak self] in self?.closeZoom() }
+        z.onErase = { [weak self] p, reach in
+            guard let self, let pg = self.zoomPage, let c = self.canvases[ObjectIdentifier(pg)], let v = self.importedViews[ObjectIdentifier(c)] else { return }
+            self.eraseOwn(at: p, reach: reach, view: v, page: pg, canvasToo: true)
+            self.zoomView?.refresh()
+        }
         view.addSubview(z)
         NSLayoutConstraint.activate([
             z.leadingAnchor.constraint(equalTo: view.leadingAnchor), z.trailingAnchor.constraint(equalTo: view.trailingAnchor), zoomHeight,
@@ -1072,8 +1082,49 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         if taken.contains(id), let d = drawings[id] { _ = writeInk(d, to: page) }
         drawings[id] = nil; taken.remove(id)
         page.rotation = ((page.rotation + deg) % 360 + 360) % 360
+        let np = bakeRotation(page, in: doc)
+        if zoomPage === page { zoomPage = np }
         markDirty()
         pdfView.layoutDocumentView()
+    }
+
+    /// a turned page drawn again as it is shown (turned by 0), with its pen strokes and text boxes carried over: the canvas, the text boxes
+    /// and the zoom window all work on the page as shown
+    @discardableResult
+    private func bakeRotation(_ page: PDFPage, in doc: PDFDocument) -> PDFPage {
+        let rot = ((page.rotation % 360) + 360) % 360
+        guard rot != 0, let np = GoodNotesConverter.independentCopy(of: page) else { return page }
+        let b = page.bounds(for: .cropBox)
+        let W = b.width, H = b.height
+        let nb = np.bounds(for: .cropBox)
+        // a point of the unturned page (from its crop box's corner, y up) → the page as shown (y down)
+        func shown(_ u: CGFloat, _ v: CGFloat) -> CGPoint {
+            switch rot {
+            case 90: return CGPoint(x: v, y: u)
+            case 180: return CGPoint(x: W - u, y: v)
+            default: return CGPoint(x: H - v, y: W - u)
+            }
+        }
+        for it in inkItems(of: page) {
+            let pts = it.points.map { shown($0.x, H - $0.y) }
+            np.addAnnotation(makeInk(ImportedInkView.Stroke(points: pts, width: it.width, color: it.color, marker: it.marker), page: np))
+        }
+        for a in page.annotations where (a.type ?? "").lowercased().contains("freetext") {
+            let r = a.bounds
+            let p1 = shown(r.minX - b.minX, r.minY - b.minY), p2 = shown(r.maxX - b.minX, r.maxY - b.minY)
+            let x = min(p1.x, p2.x), y = min(p1.y, p2.y), w = abs(p1.x - p2.x), h = abs(p1.y - p2.y)
+            page.removeAnnotation(a)
+            a.bounds = CGRect(x: nb.minX + x, y: nb.maxY - y - h, width: w, height: h)
+            np.addAnnotation(a)
+        }
+        let i = doc.index(for: page)
+        doc.removePage(at: i)
+        doc.insert(np, at: i)
+        return np
+    }
+
+    private func bakeRotations(_ d: PDFDocument) {
+        for i in 0..<d.pageCount { if let p = d.page(at: i), p.rotation % 360 != 0 { bakeRotation(p, in: d) } }
     }
 
     // MARK: search, bookmarks, text markup, text boxes, page order, import
@@ -1593,7 +1644,8 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
     private func configureEraser(_ er: UILongPressGestureRecognizer) {
         er.isEnabled = writing && (textMover.values.contains { $0 === er } ? tool == .lasso : tool == .eraser)
         let pencil = NSNumber(value: UITouch.TouchType.pencil.rawValue), finger = NSNumber(value: UITouch.TouchType.direct.rawValue)
-        er.allowedTouchTypes = pencilOnly ? [pencil] : [finger, pencil]
+        let mouse = NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)
+        er.allowedTouchTypes = pencilOnly ? [pencil, mouse] : [finger, pencil, mouse]
         if !er.isEnabled { pdfScroll?.isScrollEnabled = true }
     }
 
@@ -1643,9 +1695,12 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         }
         guard tool == .eraser, let c = g.view as? PKCanvasView,
               let v = importedViews[ObjectIdentifier(c)], let page = canvasPage[ObjectIdentifier(c)] else { return }
-        let p = g.location(in: v)
         // the circle PencilKit shows at the pen's tip stays the same size on the screen: the same reach on the page
-        let reach = eraserSize / 2 / max(0.2, pdfView.scaleFactor)
+        eraseOwn(at: g.location(in: v), reach: eraserSize / 2 / max(0.2, pdfView.scaleFactor), view: v, page: page)
+    }
+
+    /// what the eraser at p (page points) passes over goes: the page's own strokes (cut), text boxes (whole) and, with `canvasToo`, the canvas' strokes (whole)
+    func eraseOwn(at p: CGPoint, reach: CGFloat, view v: ImportedInkView, page: PDFPage, canvasToo: Bool = false) {
         func dist(_ a: CGPoint, _ b: CGPoint) -> CGFloat { // the point to the segment
             let dx = b.x - a.x, dy = b.y - a.y, l2 = dx * dx + dy * dy
             let t = l2 > 0 ? max(0, min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / l2)) : 0
@@ -1681,6 +1736,14 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
             deletedTexts[id, default: []].append(contentsOf: killed.map { $0.annotation })
             v.texts = ownTexts[id] ?? []
             markDirty(structural: false)
+        }
+        if canvasToo, let c = canvases[id] {
+            var d = c.drawing
+            let before = d.strokes.count
+            d.strokes.removeAll { st in
+                st.path.interpolatedPoints(by: .distance(2)).contains { hypot($0.location.applying(st.transform).x - p.x, $0.location.applying(st.transform).y - p.y) <= reach + $0.size.width / 2 }
+            }
+            if d.strokes.count != before { c.drawing = d; inkDirty(c) }
         }
         guard changed else { return }
         inkSelection = nil; v.selection = []
