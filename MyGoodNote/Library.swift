@@ -153,9 +153,9 @@ final class Library: ObservableObject {
         reload()
     }
 
-    func newNotebook(paper: Paper, landscape: Bool, in dir: URL, name: String? = nil) -> NoteItem? {
+    func newNotebook(paper: Paper, landscape: Bool, in dir: URL, name: String? = nil, tint: PaperTint = .white) -> NoteItem? {
         let u = freeURL(name?.isEmpty == false ? name! : "Untitled Notebook", in: dir)
-        do { try Notebook.make(paper: paper, landscape: landscape).write(to: u) } catch { return nil }
+        do { try Notebook.make(paper: paper, landscape: landscape, tint: tint).write(to: u) } catch { return nil }
         notebooks.insert(Library.rel(u)); save()
         reload()
         return item(u)

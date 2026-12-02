@@ -506,28 +506,81 @@ struct NewNoteSheet: View {
     @Environment(\.dismiss) var dismiss
     let dir: URL
     @State private var paper: Paper = .lined
+    @State private var tint: PaperTint = .cream
     @State private var landscape = false
     @State private var name = ""
+    @State private var thumbs: [String: UIImage] = [:]
+
+    private func thumb(_ p: Paper) -> UIImage? {
+        let key = "\(p.rawValue)-\(tint.rawValue)-\(landscape)"
+        if let t = thumbs[key] { return t }
+        guard let page = PDFDocument(data: Notebook.make(paper: p, landscape: landscape, tint: tint))?.page(at: 0) else { return nil }
+        return page.thumbnail(of: CGSize(width: 200, height: 260), for: .mediaBox)
+    }
+
+    private func section(_ title: String, _ list: [Paper]) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(title).font(.subheadline).foregroundStyle(.secondary)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 22) {
+                    ForEach(list) { p in
+                        Button { paper = p } label: {
+                            VStack(spacing: 8) {
+                                Group {
+                                    if let t = thumb(p) { Image(uiImage: t).resizable().scaledToFit() } else { Color.gray }
+                                }
+                                .frame(width: 120, height: landscape ? 90 : 160)
+                                .overlay(RoundedRectangle(cornerRadius: 2).stroke(paper == p ? accent : Color(white: 0.3), lineWidth: paper == p ? 3 : 1))
+                                Text(p.label).font(.system(size: 13)).foregroundStyle(paper == p ? accent : Color.white).frame(width: 130)
+                            }
+                        }
+                    }
+                }
+                .padding(.vertical, 6)
+            }
+        }
+    }
 
     var body: some View {
         NavigationStack {
-            Form {
-                TextField("이름 (비워 두면 Untitled Notebook)", text: $name)
-                Picker("종이", selection: $paper) { ForEach(Paper.allCases) { Text($0.label).tag($0) } }.pickerStyle(.inline)
-                Picker("방향", selection: $landscape) { Text("세로").tag(false); Text("가로").tag(true) }.pickerStyle(.segmented)
-            }
-            .navigationTitle("새 필기 노트")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("취소") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("만들기") {
-                        dismiss()
-                        if let n = library.newNotebook(paper: paper, landscape: landscape, in: dir, name: name) { ui.open(n, library) }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 22) {
+                    HStack(alignment: .top, spacing: 20) {
+                        VStack(spacing: 6) {
+                            Text("종이").font(.caption).foregroundStyle(.secondary)
+                            Text(paper.label).font(.system(size: 14, weight: .semibold)).multilineTextAlignment(.center)
+                            if let t = thumb(paper) { Image(uiImage: t).resizable().scaledToFit().frame(width: 110, height: landscape ? 80 : 140) }
+                        }
+                        .padding(10).frame(width: 150)
+                        .background(RoundedRectangle(cornerRadius: 8).fill(Color.black))
+                        VStack(alignment: .leading, spacing: 18) {
+                            TextField("이름 없는 노트북", text: $name).textFieldStyle(.roundedBorder)
+                            Button { create() } label: {
+                                Text("생성").font(.system(size: 18, weight: .medium)).frame(maxWidth: .infinity).padding(.vertical, 12)
+                                    .background(RoundedRectangle(cornerRadius: 10).fill(accent)).foregroundStyle(.white)
+                            }
+                        }
                     }
+                    HStack {
+                        Picker("종이 색", selection: $tint) { ForEach(PaperTint.allCases) { Text($0.label).tag($0) } }.pickerStyle(.menu)
+                        Spacer()
+                        Picker("방향", selection: $landscape) { Text("세로").tag(false); Text("가로").tag(true) }.pickerStyle(.segmented).frame(width: 160)
+                    }
+                    section("필수", Paper.allCases.filter { $0.essential })
+                    section("필기용 종이", Paper.allCases.filter { !$0.essential })
                 }
+                .padding(20)
             }
+            .navigationTitle("새로운 노트북")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("닫기") { dismiss() } } }
         }
-        .presentationDetents([.medium])
+        .presentationDetents([.large])
+    }
+
+    private func create() {
+        dismiss()
+        if let n = library.newNotebook(paper: paper, landscape: landscape, in: dir, name: name, tint: tint) { ui.open(n, library) }
     }
 }
 
