@@ -61,12 +61,11 @@ final class LibraryUI: ObservableObject {
 }
 
 enum LibTab: String, CaseIterable {
-    case documents = "문서", search = "검색", shared = "공유됨", favorites = "즐겨찾기"
+    case documents = "문서", search = "검색", favorites = "즐겨찾기"
     var symbol: String {
         switch self {
         case .documents: return "square.grid.3x3.fill"
         case .search: return "magnifyingglass"
-        case .shared: return "person.2.fill"
         case .favorites: return "bookmark.fill"
         }
     }
@@ -88,7 +87,6 @@ struct RootView: View {
                 switch tab {
                 case .documents: DocumentsTab()
                 case .search: SearchTab()
-                case .shared: SharedTab()
                 case .favorites: FavoritesTab()
                 }
             }
@@ -117,7 +115,7 @@ struct RootView: View {
         }
     }
 
-    /// GoodNotes' floating bar: 문서 · 검색 · 공유됨 · 즐겨찾기
+    /// GoodNotes' floating bar: 문서 · 검색 · 즐겨찾기
     private var tabBar: some View {
         HStack(spacing: 0) {
             ForEach(LibTab.allCases, id: \.self) { t in
@@ -413,24 +411,6 @@ struct SearchTab: View {
                 }
                 Color.clear.frame(height: 90)
             }
-        }
-    }
-}
-
-// MARK: 공유됨
-
-struct SharedTab: View {
-    var body: some View {
-        VStack(alignment: .leading) {
-            ScreenTitle(text: "공유됨").padding(.top, 70).padding(.horizontal, 24)
-            Spacer()
-            VStack(spacing: 10) {
-                Image(systemName: "person.2").font(.system(size: 54)).foregroundStyle(.secondary)
-                Text("공유된 문서가 없습니다").font(.headline)
-                Text("공유 기능은 아직 지원하지 않습니다. 노트의 공유 버튼으로 PDF를 보낼 수 있습니다.").foregroundStyle(.secondary).multilineTextAlignment(.center)
-            }
-            .frame(maxWidth: .infinity)
-            Spacer()
         }
     }
 }
