@@ -8,12 +8,14 @@ import UniformTypeIdentifiers
 struct MyGoodNoteApp: App {
     @StateObject private var library = Library()
     @StateObject private var ui = LibraryUI()
+    @StateObject private var ocr = OCRIndex()
 
     var body: some Scene {
         WindowGroup {
             RootView()
                 .environmentObject(library)
                 .environmentObject(ui)
+                .environmentObject(ocr)
                 .preferredColorScheme(.dark)
                 .onOpenURL { url in
                     // "Open in MyGoodNote" from Files, Mail, …
@@ -444,6 +446,7 @@ struct DocumentsTab: View {
 struct SearchTab: View {
     @EnvironmentObject var library: Library
     @EnvironmentObject var ui: LibraryUI
+    @EnvironmentObject var ocr: OCRIndex
     @State private var query = ""
 
     var body: some View {
@@ -470,9 +473,36 @@ struct SearchTab: View {
                     CoverGrid(items: library.recentItems) { ui.open($0, library) }
                 } else {
                     let found = library.allNotes().filter { $0.title.localizedCaseInsensitiveContains(query) }
-                    if found.isEmpty { Text("결과가 없습니다").foregroundStyle(.secondary).padding(.horizontal, 28) }
+                    let hits = ocr.hits(query)
+                    if found.isEmpty && hits.isEmpty { Text("결과가 없습니다").foregroundStyle(.secondary).padding(.horizontal, 28) }
                     CoverGrid(items: found) { ui.open($0, library) }
+                    if !hits.isEmpty {
+                        Text("필기 안의 글자").font(.system(size: 22, weight: .bold)).padding(.horizontal, 28)
+                        ForEach(Array(hits.prefix(60).enumerated()), id: \.offset) { _, h in
+                            if let n = library.note(rel: h.rel) {
+                                Button { ui.open(n, library) } label: {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text("\(n.title) · \(h.page + 1)쪽").foregroundStyle(accent)
+                                        Text(h.text).font(.footnote).foregroundStyle(.secondary)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 28)
+                                }
+                            }
+                        }
+                    }
                 }
+                // the handwriting read once, so that the search finds it
+                VStack(alignment: .leading, spacing: 6) {
+                    if let p = ocr.progress {
+                        HStack { ProgressView(); Text("필기 글자 읽는 중 · \(p)").font(.footnote).foregroundStyle(.secondary); Spacer(); Button("중지") { ocr.cancel() }.foregroundStyle(accent) }
+                    } else {
+                        Button { ocr.build(library.allNotes()) } label: {
+                            Label(ocr.noteCount == 0 ? "필기 글자 검색 준비 (손글씨 읽기)" : "필기 글자 색인 새로 고침 (\(ocr.noteCount)개 노트)", systemImage: "text.viewfinder")
+                        }.foregroundStyle(accent)
+                        Text("손으로 쓴 쪽을 한 번 읽어 두면, 위 검색창에서 그 글자도 찾습니다. 노트가 많으면 오래 걸리니 충전 중에 해 두세요.").font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.horizontal, 28)
                 Color.clear.frame(height: 90)
             }
         }

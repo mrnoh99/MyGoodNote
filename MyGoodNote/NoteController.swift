@@ -1018,7 +1018,35 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
             UIAction(title: "페이지를 뒤로 옮기기", image: UIImage(systemName: "arrow.down.doc"), attributes: i + 1 >= doc.pageCount ? .disabled : []) { [weak self] _ in self?.movePage(page, 1) },
             UIAction(title: "다른 PDF 가져오기 (이 페이지 뒤)", image: UIImage(systemName: "doc.badge.arrow.up")) { [weak self] _ in self?.importPdf() },
         ])
-        return [pageItems, settings, more]
+        let diag = UIMenu(title: "", options: .displayInline, children: [
+            UIAction(title: "진단 (성능·상태)", image: UIImage(systemName: "stethoscope")) { [weak self] _ in self?.showDiagnostics() },
+        ])
+        return [pageItems, settings, more, diag]
+    }
+
+    /// what the page and the file are like now, and how long drawing and saving took: for finding what is slow
+    private func showDiagnostics() {
+        var lines: [String] = []
+        var rotated = 0, inkPages = 0, inkTotal = 0
+        for n in 0..<doc.pageCount {
+            guard let p = doc.page(at: n) else { continue }
+            if p.rotation % 360 != 0 { rotated += 1 }
+            let k = p.annotations.filter { ($0.type ?? "").lowercased().contains("ink") }.count
+            if k > 0 { inkPages += 1; inkTotal += k }
+        }
+        if let page = pdfView.currentPage {
+            let id = ObjectIdentifier(page)
+            lines.append("현재 \(doc.index(for: page) + 1)쪽: 가져온 획 \(ownInkModel[id]?.count ?? 0), 새 획 \(canvases[id]?.drawing.strokes.count ?? drawings[id]?.strokes.count ?? 0), 글상자 \(ownTexts[id]?.count ?? 0), 회전 \(page.rotation)°")
+        }
+        lines.append("문서: \(doc.pageCount)쪽, 필기 있는 쪽 \(inkPages), 필기 주석 \(inkTotal)개, 돌아간 쪽 \(rotated)")
+        lines.append("마지막 그리기 \(String(format: "%.1f", Perf.lastDrawMs)) ms, 가장 오래 \(String(format: "%.1f", Perf.maxDrawMs)) ms")
+        lines.append(Perf.lastSaveMs > 0 ? "마지막 저장 \(Int(Perf.lastSaveMs)) ms, 파일 \(ByteCountFormatter.string(fromByteCount: Int64(Perf.lastSaveBytes), countStyle: .file))" : "저장한 적 없음")
+        lines.append("확대 \(String(format: "%.2f", pdfView.scaleFactor))배, 도구 \(tool), 펜슬 전용 \(pencilOnly ? "예" : "아니오")")
+        lines.append("빌드 \(ImportModel.buildTag)")
+        let a = UIAlertController(title: "진단", message: lines.joined(separator: "\n"), preferredStyle: .alert)
+        a.addAction(UIAlertAction(title: "복사", style: .default) { _ in UIPasteboard.general.string = lines.joined(separator: "\n") })
+        a.addAction(UIAlertAction(title: "닫기", style: .cancel))
+        present(a, animated: true)
     }
 
     private func setDirection(_ d: PDFDisplayDirection) {
@@ -2197,6 +2225,8 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
             saving = false
             stamp = fileStamp()
             if ok { dirty = false; structural = false; inkChanged.removeAll(); status.text = "저장됨"; tell("saved"); reportState() } else { status.text = "저장 실패" }
+            Perf.lastSaveMs = (CACurrentMediaTime() - t0) * 1000
+            Perf.lastSaveBytes = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? Int) ?? 0
             AEPdfNative.note("필기 화면 저장: \(added.count)획, 쓰기 \(Int((tw - t0) * 1000)) ms · 바꾸기 \(Int((CACurrentMediaTime() - tw) * 1000)) ms")
             if !ok {
                 let alert = UIAlertController(title: "저장하지 못했습니다", message: "다시 시도하거나 편집기에서 저장해 보세요.", preferredStyle: .alert)
@@ -2350,9 +2380,26 @@ extension NoteController {
 
 
 /// a page's own pen strokes, drawn with Core Graphics at the scale the page is shown at: sharp, in their own colors
+/// numbers for the 진단 screen
+enum Perf {
+    static var lastDrawMs = 0.0, maxDrawMs = 0.0
+    static var lastSaveMs = 0.0, lastSaveBytes = 0
+}
+
 final class ImportedInkView: UIView {
     struct Stroke { let points: [CGPoint]; let width: CGFloat; let color: UIColor; let marker: Bool }
-    var strokes: [Stroke] = [] { didSet { setNeedsDisplay() } }
+    /// each stroke's box, found once when the strokes change: what lies outside the part being drawn is skipped
+    private var boxes: [CGRect] = []
+    var strokes: [Stroke] = [] {
+        didSet {
+            boxes = strokes.map { s in
+                var r = CGRect.null
+                for q in s.points { r = r.union(CGRect(x: q.x, y: q.y, width: 0, height: 0)) }
+                return r.isNull ? r : r.insetBy(dx: -s.width - 1, dy: -s.width - 1)
+            }
+            setNeedsDisplay()
+        }
+    }
     struct TextItem { let rect: CGRect; let text: String; let font: UIFont; let color: UIColor; let alignment: NSTextAlignment; let annotation: PDFAnnotation }
     var texts: [TextItem] = [] { didSet { setNeedsDisplay() } }
     /// the lasso: the strokes chosen (by index), how far they are being dragged, and the path being drawn
@@ -2390,20 +2437,46 @@ final class ImportedInkView: UIView {
 
     override func draw(_ rect: CGRect) {
         guard let ctx = UIGraphicsGetCurrentContext() else { return }
+        let t0 = CACurrentMediaTime()
+        defer { Perf.lastDrawMs = (CACurrentMediaTime() - t0) * 1000; Perf.maxDrawMs = max(Perf.maxDrawMs, Perf.lastDrawMs) }
         ctx.setLineCap(.round)
         ctx.setLineJoin(.round)
         let sb = selectionBounds
         let center = CGPoint(x: sb.midX, y: sb.midY)
-        for (i, s) in strokes.enumerated() where s.points.count >= 2 {
-            let sel = selection.contains(i)
-            ctx.setStrokeColor(s.color.withAlphaComponent(s.marker ? 0.4 : 1).cgColor)
-            ctx.setLineWidth(s.width)
+        // strokes of one color and width are put into one path (a few calls instead of thousands); the ones outside the drawn part are left out
+        var pending: [Int] = []
+        func flush() {
+            guard let f = pending.first else { return }
+            ctx.setStrokeColor(strokes[f].color.withAlphaComponent(strokes[f].marker ? 0.4 : 1).cgColor)
+            ctx.setLineWidth(strokes[f].width)
             ctx.beginPath()
-            let pts = sel ? s.points.map { shown($0, center: center) } : s.points
-            ctx.move(to: pts[0])
-            for q in pts.dropFirst() { ctx.addLine(to: q) }
+            for i in pending {
+                let s = strokes[i]
+                ctx.move(to: s.points[0])
+                for q in s.points.dropFirst() { ctx.addLine(to: q) }
+            }
             ctx.strokePath()
+            pending = []
         }
+        for (i, s) in strokes.enumerated() where s.points.count >= 2 {
+            if selection.contains(i) {
+                flush()
+                ctx.setStrokeColor(s.color.withAlphaComponent(s.marker ? 0.4 : 1).cgColor)
+                ctx.setLineWidth(s.width)
+                ctx.beginPath()
+                let pts = s.points.map { shown($0, center: center) }
+                ctx.move(to: pts[0])
+                for q in pts.dropFirst() { ctx.addLine(to: q) }
+                ctx.strokePath()
+                continue
+            }
+            if i < boxes.count, !boxes[i].intersects(rect) { continue }
+            // a marker's see-through lines would darken where they cross inside one path: each goes alone
+            if s.marker { flush(); pending = [i]; flush(); continue }
+            if let f = pending.first, strokes[f].width != s.width || !strokes[f].color.isEqual(s.color) || strokes[f].marker { flush() }
+            pending.append(i)
+        }
+        flush()
         let blue = UIColor.systemBlue
         if !sb.isNull {
             let r = sb.insetBy(dx: -6, dy: -6)
