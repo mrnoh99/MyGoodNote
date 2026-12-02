@@ -122,7 +122,8 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
     private var pdfTopC: NSLayoutConstraint?
     private var zoomHeightStart: CGFloat = 330
     private var movingText: (item: ImportedInkView.TextItem, start: CGPoint, moved: Bool)?
-    private enum LassoMode { case none, drawing, moving }
+    private enum LassoMode { case none, drawing, moving, turning }
+    private var turnStart: CGFloat = 0
     private var lassoMode = LassoMode.none
     private var lassoStart = CGPoint.zero
     private var lassoPoints: [CGPoint] = []
@@ -712,6 +713,9 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         for c in canvases.values { c.tool = t; c.isUserInteractionEnabled = ink; c.drawingPolicy = pencilOnly ? .pencilOnly : .anyInput }
         for er in ownEraser.values { configureEraser(er) }
         for mv in textMover.values { configureEraser(mv) }
+        if tool == .lasso && writing {
+            for c in canvases.values { if let page = canvasPage[ObjectIdentifier(c)] { canvasStrokesToOwn(c, page: page) } }
+        }
         if takesInkNow {
             for (id, c) in canvases {
                 guard let page = canvasPage[ObjectIdentifier(c)], !taken.contains(id) else { continue }
@@ -1505,6 +1509,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         // the page's own pen strokes stay as PDF annotations, drawn by PDFKit (sharp and even), until the eraser or the lasso needs them in the canvas
         c.drawing = drawings[id] ?? (takesInkNow ? takeInk(of: page) : PKDrawing())
         if !taken.contains(id) { showOwnInk(on: c, page: page) }
+        if tool == .lasso && writing { canvasStrokesToOwn(c, page: page); canvasPage[ObjectIdentifier(c)] = page }
         // the eraser takes the page's own strokes (they are not in the canvas) off: a stroke goes when the eraser passes over it
         let er = UILongPressGestureRecognizer(target: self, action: #selector(eraseOwnInk(_:)))
         er.minimumPressDuration = 0
@@ -1729,14 +1734,47 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
             for pts in runs { result.append(ImportedInkView.Stroke(points: pts, width: s.width, color: s.color, marker: s.marker)) }
         }
         let id = ObjectIdentifier(page)
-        // a text box the eraser touches goes whole
-        let killed = (ownTexts[id] ?? []).filter { $0.rect.insetBy(dx: -reach, dy: -reach).contains(p) }
-        if !killed.isEmpty {
-            ownTexts[id]?.removeAll { t in killed.contains { $0.annotation === t.annotation } }
-            deletedTexts[id, default: []].append(contentsOf: killed.map { $0.annotation })
-            v.texts = ownTexts[id] ?? []
-            markDirty(structural: false)
+        // a text box: only the letters the eraser passes over go (the rest stay where they are); with none left the box goes
+        var textChanged = false
+        for t in ownTexts[id] ?? [] where t.rect.insetBy(dx: -reach, dy: -reach).contains(p) {
+            let chars = Array(t.text)
+            let para = NSMutableParagraphStyle()
+            para.alignment = t.alignment
+            let inner = t.rect.insetBy(dx: 2, dy: 2)
+            let storage = NSTextStorage(string: t.text, attributes: [.font: t.font, .paragraphStyle: para])
+            let layout = NSLayoutManager()
+            let container = NSTextContainer(size: CGSize(width: inner.width, height: .greatestFiniteMagnitude))
+            container.lineFragmentPadding = 0
+            layout.addTextContainer(container)
+            storage.addLayoutManager(layout)
+            layout.ensureLayout(for: container)
+            var out = chars
+            var hit = false
+            let ns = t.text as NSString
+            var idx = 0
+            for (k, ch) in chars.enumerated() {
+                let len = String(ch).utf16.count
+                defer { idx += len }
+                if ch == " " || ch == "\n" || ch == "\t" { continue }
+                let glyphs = layout.glyphRange(forCharacterRange: NSRange(location: idx, length: min(len, ns.length - idx)), actualCharacterRange: nil)
+                var r = layout.boundingRect(forGlyphRange: glyphs, in: container)
+                r = r.offsetBy(dx: inner.minX, dy: inner.minY)
+                if r.insetBy(dx: -reach, dy: -reach).contains(p), hypot(max(0, abs(p.x - r.midX) - r.width / 2), max(0, abs(p.y - r.midY) - r.height / 2)) <= reach {
+                    out[k] = " "; hit = true
+                }
+            }
+            guard hit else { continue }
+            textChanged = true
+            let newText = String(out)
+            if newText.allSatisfy({ $0 == " " || $0 == "\n" || $0 == "\t" }) {
+                ownTexts[id]?.removeAll { $0.annotation === t.annotation }
+                deletedTexts[id, default: []].append(t.annotation)
+            } else if let i = ownTexts[id]?.firstIndex(where: { $0.annotation === t.annotation }) {
+                t.annotation.contents = newText
+                ownTexts[id]?[i] = ImportedInkView.TextItem(rect: t.rect, text: newText, font: t.font, color: t.color, alignment: t.alignment, annotation: t.annotation)
+            }
         }
+        if textChanged { v.texts = ownTexts[id] ?? []; markDirty(structural: false) }
         if canvasToo, let c = canvases[id] {
             var d = c.drawing
             let before = d.strokes.count
@@ -1839,7 +1877,11 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
                 // not on a text box: the page's own strokes — drag the chosen ones, or draw a lasso round some
                 guard let v = importedViews[ObjectIdentifier(c)] else { return }
                 lassoStart = p
-                if let sel = inkSelection, sel.id == id, selectionRect(sel.idx, in: v).insetBy(dx: -14, dy: -14).contains(p) {
+                if let sel = inkSelection, sel.id == id, let h = v.handlePoint, hypot(p.x - h.x, p.y - h.y) <= 26 / max(0.3, pdfView.scaleFactor) + 10 {
+                    let b = v.selectionBounds
+                    turnStart = atan2(p.y - b.midY, p.x - b.midX)
+                    lassoMode = .turning
+                } else if let sel = inkSelection, sel.id == id, selectionRect(sel.idx, in: v).insetBy(dx: -14, dy: -14).contains(p) {
                     lassoMode = .moving
                 } else {
                     inkSelection = nil; v.selection = []
@@ -1853,6 +1895,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         case .changed where lassoMode != .none:
             guard let v = importedViews[ObjectIdentifier(c)] else { return }
             if lassoMode == .drawing { lassoPoints.append(p); v.lassoPath = lassoPoints }
+            else if lassoMode == .turning { let b = v.selectionBounds; v.selectionRotation = atan2(p.y - b.midY, p.x - b.midX) - turnStart }
             else { v.selectionOffset = CGPoint(x: p.x - lassoStart.x, y: p.y - lassoStart.y) }
         case .ended where lassoMode != .none, .cancelled where lassoMode != .none, .failed where lassoMode != .none:
             pdfScroll?.isScrollEnabled = true
@@ -1868,6 +1911,20 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
                     return !s.points.isEmpty && inside * 2 >= s.points.count
                 }.map { $0.offset })
                 if !chosen.isEmpty { inkSelection = (id, chosen); v.selection = chosen }
+            } else if mode == .turning, let sel = inkSelection {
+                let angle = v.selectionRotation
+                let b = v.selectionBounds, c = CGPoint(x: b.midX, y: b.midY)
+                v.selectionRotation = 0
+                if ok, abs(angle) > 0.02 {
+                    var all = v.strokes
+                    let co = cos(angle), si = sin(angle)
+                    for i in sel.idx where i < all.count {
+                        let s = all[i]
+                        all[i] = ImportedInkView.Stroke(points: s.points.map { q in CGPoint(x: c.x + (q.x - c.x) * co - (q.y - c.y) * si, y: c.y + (q.x - c.x) * si + (q.y - c.y) * co) }, width: s.width, color: s.color, marker: s.marker)
+                    }
+                    v.strokes = all; ownInkModel[id] = all; ownInkEdited.insert(id)
+                    markDirty(structural: false); zoomView?.refresh()
+                }
             } else if let sel = inkSelection {
                 let dx = p.x - lassoStart.x, dy = p.y - lassoStart.y
                 v.selectionOffset = .zero
@@ -1908,6 +1965,29 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
             if let c = canvases[id] { refreshOwnView(c, page) }
         default: break
         }
+    }
+
+    /// the strokes written in the canvas taken into the page's own strokes: the lasso (of a Pencil or a mouse) then works on all of them alike
+    private func canvasStrokesToOwn(_ c: PKCanvasView, page: PDFPage) {
+        let id = ObjectIdentifier(page)
+        let d = c.drawing
+        guard !d.strokes.isEmpty else { return }
+        parseOwn(page)
+        var model = ownInkModel[id] ?? []
+        for st in d.strokes {
+            let pts = st.path.interpolatedPoints(by: .distance(1.5)).map { $0.location.applying(st.transform) }
+            guard pts.count >= 2 else { continue }
+            let sizes = st.path.map { $0.size.width }
+            let width = max(0.5, sizes.isEmpty ? 2 : sizes.reduce(0, +) / CGFloat(sizes.count))
+            let marker = st.ink.inkType == .marker || st.ink.color.cgColor.alpha < 0.99
+            model.append(ImportedInkView.Stroke(points: pts, width: width, color: marker ? st.ink.color.withAlphaComponent(1) : st.ink.color, marker: marker))
+        }
+        ownInkModel[id] = model
+        ownInkEdited.insert(id)
+        drawings[id] = PKDrawing()
+        c.drawing = PKDrawing()
+        refreshOwnView(c, page)
+        markDirty(structural: false)
     }
 
     private func selectionRect(_ idx: Set<Int>, in v: ImportedInkView) -> CGRect {
@@ -2279,6 +2359,25 @@ final class ImportedInkView: UIView {
     var selection = Set<Int>() { didSet { setNeedsDisplay() } }
     var selectionOffset = CGPoint.zero { didSet { setNeedsDisplay() } }
     var lassoPath: [CGPoint] = [] { didSet { setNeedsDisplay() } }
+    var selectionRotation: CGFloat = 0 { didSet { setNeedsDisplay() } }
+    /// the chosen strokes' box (before they are moved or turned)
+    var selectionBounds: CGRect {
+        var r = CGRect.null
+        for i in selection where i < strokes.count { for q in strokes[i].points { r = r.union(CGRect(x: q.x, y: q.y, width: 0, height: 0)) } }
+        return r
+    }
+    /// a point of a chosen stroke as it is shown now (turned about the box's middle, then moved)
+    func shown(_ q: CGPoint, center c: CGPoint) -> CGPoint {
+        let co = cos(selectionRotation), si = sin(selectionRotation)
+        let dx = q.x - c.x, dy = q.y - c.y
+        return CGPoint(x: c.x + dx * co - dy * si + selectionOffset.x, y: c.y + dx * si + dy * co + selectionOffset.y)
+    }
+    /// the round handle above the chosen strokes: dragging it turns them
+    var handlePoint: CGPoint? {
+        let b = selectionBounds
+        guard !b.isNull else { return nil }
+        return shown(CGPoint(x: b.midX, y: b.minY - 40), center: CGPoint(x: b.midX, y: b.midY))
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -2293,23 +2392,31 @@ final class ImportedInkView: UIView {
         guard let ctx = UIGraphicsGetCurrentContext() else { return }
         ctx.setLineCap(.round)
         ctx.setLineJoin(.round)
-        var box = CGRect.null
+        let sb = selectionBounds
+        let center = CGPoint(x: sb.midX, y: sb.midY)
         for (i, s) in strokes.enumerated() where s.points.count >= 2 {
             let sel = selection.contains(i)
-            let o = sel ? selectionOffset : .zero
             ctx.setStrokeColor(s.color.withAlphaComponent(s.marker ? 0.4 : 1).cgColor)
             ctx.setLineWidth(s.width)
             ctx.beginPath()
-            ctx.move(to: CGPoint(x: s.points[0].x + o.x, y: s.points[0].y + o.y))
-            for q in s.points.dropFirst() { ctx.addLine(to: CGPoint(x: q.x + o.x, y: q.y + o.y)) }
+            let pts = sel ? s.points.map { shown($0, center: center) } : s.points
+            ctx.move(to: pts[0])
+            for q in pts.dropFirst() { ctx.addLine(to: q) }
             ctx.strokePath()
-            if sel { for q in s.points { box = box.union(CGRect(x: q.x + o.x, y: q.y + o.y, width: 0, height: 0)) } }
         }
         let blue = UIColor.systemBlue
-        if !box.isNull {
+        if !sb.isNull {
+            let r = sb.insetBy(dx: -6, dy: -6)
+            let corners = [CGPoint(x: r.minX, y: r.minY), CGPoint(x: r.maxX, y: r.minY), CGPoint(x: r.maxX, y: r.maxY), CGPoint(x: r.minX, y: r.maxY)].map { shown($0, center: center) }
             ctx.setStrokeColor(blue.cgColor); ctx.setLineWidth(1.2); ctx.setLineDash(phase: 0, lengths: [5, 4])
-            ctx.stroke(box.insetBy(dx: -6, dy: -6))
+            ctx.beginPath(); ctx.move(to: corners[0]); for q in corners.dropFirst() { ctx.addLine(to: q) }; ctx.closePath(); ctx.strokePath()
             ctx.setLineDash(phase: 0, lengths: [])
+            if let h = handlePoint {
+                let top = shown(CGPoint(x: sb.midX, y: r.minY), center: center)
+                ctx.setLineWidth(1.2); ctx.beginPath(); ctx.move(to: top); ctx.addLine(to: h); ctx.strokePath()
+                ctx.setFillColor(UIColor.white.cgColor); ctx.fillEllipse(in: CGRect(x: h.x - 9, y: h.y - 9, width: 18, height: 18))
+                ctx.setStrokeColor(blue.cgColor); ctx.setLineWidth(2); ctx.strokeEllipse(in: CGRect(x: h.x - 9, y: h.y - 9, width: 18, height: 18))
+            }
         }
         if lassoPath.count >= 2 {
             ctx.setStrokeColor(blue.cgColor); ctx.setLineWidth(1.5); ctx.setLineDash(phase: 0, lengths: [6, 4])

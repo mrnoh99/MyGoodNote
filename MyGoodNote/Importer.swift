@@ -82,7 +82,7 @@ final class ImportModel: ObservableObject {
 
     static let folderName = "GoodNotes 가져옴"
     /// 진단에 찍어 어느 빌드인지 알아보기 위한 표식 (기능을 바꿀 때마다 올립니다)
-    static let buildTag = "r43 마우스 올가미·회전쪽·확대창 지우개"
+    static let buildTag = "r44 글자 부분지우기·올가미 돌리기·새 획 선택"
 
     /// 가져올 파일 하나를 넘겨주는 함수: (파일, 가져온 뒤의 상대 경로, 이 앱이 만든 임시 파일인지)
     typealias Emit = (_ url: URL, _ rel: String, _ owned: Bool) -> Void
