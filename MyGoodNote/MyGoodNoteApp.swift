@@ -727,6 +727,42 @@ struct MoveSheet: View {
     }
 }
 
+/// the writing screen (NoteController) as a SwiftUI view
+struct NoteScreen: UIViewControllerRepresentable {
+    let item: NoteItem
+    let tabs: [NoteItem]
+    let onClose: () -> Void
+    @EnvironmentObject var ui: LibraryUI
+
+    func makeUIViewController(context: Context) -> UIViewController {
+        let url = item.url
+        let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
+        // read into memory, not from the file: PDFKit reads a URL-opened file lazily while it draws, and a save changes that file under it
+        let opened: PDFDocument?
+        if size > 0 && size <= 400 * 1024 * 1024, let data = try? Data(contentsOf: url) { opened = PDFDocument(data: data) } else { opened = PDFDocument(url: url) }
+        guard let doc = opened, !doc.isLocked else {
+            let a = UIViewController()
+            a.view.backgroundColor = .systemBackground
+            DispatchQueue.main.async { onClose() }
+            return a
+        }
+        let vc = NoteController(doc: doc, path: url.path, title: item.title, coordinated: false)
+        vc.onClose = onClose
+        vc.tabs = tabs.map { NoteController.TabInfo(id: $0.url, title: $0.title) }
+        vc.activeTab = url
+        vc.onTab = { [ui] action in
+            switch action {
+            case .select(let u): ui.select(u)
+            case .close(let u): ui.closeTab(u)
+            case .new: break
+            }
+        }
+        return vc
+    }
+
+    func updateUIViewController(_ vc: UIViewController, context: Context) {}
+}
+
 // MARK: 설정 · 휴지통
 
 struct SettingsSheet: View {
