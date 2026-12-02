@@ -282,6 +282,10 @@ struct DocumentsTab: View {
     @State private var naming = false
     @State private var folderName = ""
     @State private var pickingImages = false
+    @State private var showTemplate = false
+    @State private var showSettings = false
+    @State private var showTrash = false
+    @State private var showAbout = false
     @State private var imageItems: [PhotosPickerItem] = []
     @State private var scanning = false
     @State private var shooting = false
@@ -319,6 +323,13 @@ struct DocumentsTab: View {
                             Button { picking = true } label: { Label("PDF 한 개를 이 폴더로", systemImage: "doc.badge.plus") }
                         } label: { Image(systemName: "square.and.arrow.down") }
                         Button { folderName = ""; naming = true } label: { Image(systemName: "folder.badge.plus") }
+                        Menu {
+                            Button { showTemplate = true } label: { Label("노트북 템플릿", systemImage: "rectangle.on.rectangle.angled") }
+                            Button { showSettings = true } label: { Label("설정", systemImage: "slider.horizontal.3") }
+                            Button { showTrash = true } label: { Label("휴지통", systemImage: "trash") }
+                            Button { ui.openImport(.none) } label: { Label("GoodNotes 4·5·6에서 데이터 불러오기", systemImage: "square.and.arrow.down") }
+                            Button { showAbout = true } label: { Label("정보", systemImage: "square.and.pencil") }
+                        } label: { Image(systemName: "gearshape") }
                     }
                 }
                 .padding(.top, 70)
@@ -354,6 +365,12 @@ struct DocumentsTab: View {
             }
         }
         .sheet(isPresented: $creating) { NewNoteSheet(dir: dir) }
+        .sheet(isPresented: $showTemplate) { NewNoteSheet(dir: dir, settingDefaults: true) }
+        .sheet(isPresented: $showSettings) { SettingsSheet() }
+        .sheet(isPresented: $showTrash) { TrashSheet() }
+        .alert("MyGoodNotes", isPresented: $showAbout) { Button("확인") {} } message: {
+            Text("버전 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))\n빌드 \(ImportModel.buildTag)\nDeveloped by JaiSung NOH MD 2026")
+        }
         .photosPicker(isPresented: $pickingImages, selection: $imageItems, matching: .images)
         .onChange(of: imageItems) { items in
             guard !items.isEmpty else { return }
@@ -535,6 +552,11 @@ struct NewNoteSheet: View {
     @EnvironmentObject var ui: LibraryUI
     @Environment(\.dismiss) var dismiss
     let dir: URL
+    /// true: the sheet of the gear menu's 노트북 템플릿 — it sets what a new notebook starts with instead of making one
+    var settingDefaults = false
+    @AppStorage("tplPaper") private var tplPaper = Paper.lined.rawValue
+    @AppStorage("tplTint") private var tplTint = PaperTint.cream.rawValue
+    @AppStorage("tplLandscape") private var tplLandscape = false
     @State private var paper: Paper = .lined
     @State private var tint: PaperTint = .cream
     @State private var landscape = false
@@ -584,9 +606,10 @@ struct NewNoteSheet: View {
                         .padding(10).frame(width: 150)
                         .background(RoundedRectangle(cornerRadius: 8).fill(Color.black))
                         VStack(alignment: .leading, spacing: 18) {
-                            TextField("이름 없는 노트북", text: $name).textFieldStyle(.roundedBorder)
+                            if !settingDefaults { TextField("이름 없는 노트북", text: $name).textFieldStyle(.roundedBorder) }
+                            else { Text("새 노트북이 처음에 쓸 종이").font(.footnote).foregroundStyle(.secondary) }
                             Button { create() } label: {
-                                Text("생성").font(.system(size: 18, weight: .medium)).frame(maxWidth: .infinity).padding(.vertical, 12)
+                                Text(settingDefaults ? "기본값으로 저장" : "생성").font(.system(size: 18, weight: .medium)).frame(maxWidth: .infinity).padding(.vertical, 12)
                                     .background(RoundedRectangle(cornerRadius: 10).fill(accent)).foregroundStyle(.white)
                             }
                         }
@@ -601,7 +624,12 @@ struct NewNoteSheet: View {
                 }
                 .padding(20)
             }
-            .navigationTitle("새로운 노트북")
+            .navigationTitle(settingDefaults ? "노트북 템플릿" : "새로운 노트북")
+            .onAppear {
+                paper = Paper(rawValue: tplPaper) ?? .lined
+                tint = PaperTint(rawValue: tplTint) ?? .cream
+                landscape = tplLandscape
+            }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("닫기") { dismiss() } } }
         }
@@ -609,6 +637,7 @@ struct NewNoteSheet: View {
     }
 
     private func create() {
+        if settingDefaults { tplPaper = paper.rawValue; tplTint = tint.rawValue; tplLandscape = landscape; dismiss(); return }
         dismiss()
         if let n = library.newNotebook(paper: paper, landscape: landscape, in: dir, name: name, tint: tint) { ui.open(n, library) }
     }
@@ -677,4 +706,94 @@ struct NoteScreen: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ vc: UIViewController, context: Context) {}
+}
+
+
+// MARK: 설정 · 휴지통
+
+struct SettingsSheet: View {
+    @EnvironmentObject var library: Library
+    @EnvironmentObject var ui: LibraryUI
+    @EnvironmentObject var ocr: OCRIndex
+    @Environment(\.dismiss) var dismiss
+    @AppStorage("pencilOnlyDefault") private var pencilOnly = true
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("필기") {
+                    Toggle("스타일러스 및 손바닥 인식 방지", isOn: $pencilOnly)
+                    Text("켜면 애플 펜슬(과 마우스)로만 쓰고, 손가락은 스크롤과 확대에만 씁니다. 새로 여는 노트부터 적용됩니다.").font(.footnote).foregroundStyle(.secondary)
+                }
+                Section("필기 인식 · 검색 색인") {
+                    if let p = ocr.progress {
+                        HStack { ProgressView(); Text(p).font(.footnote); Spacer(); Button("중지") { ocr.cancel() } }
+                    } else {
+                        Button { ocr.build(library.allNotes()) } label: { Label(ocr.noteCount == 0 ? "손글씨 읽어 색인 만들기" : "색인 새로 고침 (\(ocr.noteCount)개 노트)", systemImage: "text.viewfinder") }
+                    }
+                    Text("손으로 쓴 쪽을 한 번 읽어 두면 검색 탭에서 그 글자도 찾습니다.").font(.footnote).foregroundStyle(.secondary)
+                }
+                Section("iCloud") {
+                    Label(library.iCloudReady ? "연결됨" : "연결 안 됨", systemImage: library.iCloudReady ? "icloud" : "icloud.slash")
+                    Text(Library.folder.path).font(.caption2).foregroundStyle(.secondary)
+                    Button("기기의 설정 앱 열기") { if let u = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(u) } }
+                }
+                Section("백업 데이터") {
+                    Button { ui.export(NoteItem(url: Library.folder, modified: Date(), size: 0, isFolder: true)) } label: { Label("모든 문서를 zip으로 내보내기", systemImage: "externaldrive") }
+                    Text("자료 폴더 전체를 하나의 zip으로 묶어 파일 앱·AirDrop 등으로 보냅니다. 문서가 많으면 오래 걸립니다.").font(.footnote).foregroundStyle(.secondary)
+                }
+                Section("문제 해결") {
+                    Button { dismiss(); DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { ui.openImport(.none) } } label: { Label("가져오기 진단 보기", systemImage: "stethoscope") }
+                    Button { library.clearThumbnails(); library.reload() } label: { Label("썸네일 다시 만들기", systemImage: "photo.on.rectangle") }
+                }
+            }
+            .navigationTitle("설정")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("완료") { dismiss() } } }
+        }
+    }
+}
+
+struct TrashSheet: View {
+    @EnvironmentObject var library: Library
+    @Environment(\.dismiss) var dismiss
+    @State private var confirmEmpty = false
+
+    var body: some View {
+        NavigationStack {
+            let items = library.trashItems().sorted { $0.modified > $1.modified }
+            Group {
+                if items.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: "trash").font(.system(size: 54)).foregroundStyle(.secondary)
+                        Text("휴지통이 비어 있습니다").font(.headline)
+                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    List {
+                        ForEach(items) { n in
+                            HStack(spacing: 14) {
+                                Cover(item: n, height: 60).frame(width: 64)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(n.title).lineLimit(2)
+                                    Text(n.modified.formatted(date: .numeric, time: .shortened)).font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button("복원") { library.restore(n) }.buttonStyle(.borderless).foregroundStyle(accent)
+                                Button("영구 삭제", role: .destructive) { library.deleteForever(n) }.buttonStyle(.borderless)
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("휴지통")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("휴지통 비우기", role: .destructive) { confirmEmpty = true }.disabled(items.isEmpty) }
+                ToolbarItem(placement: .confirmationAction) { Button("완료") { dismiss() } }
+            }
+            .alert("휴지통을 비울까요?", isPresented: $confirmEmpty) {
+                Button("비우기", role: .destructive) { library.emptyTrash() }
+                Button("취소", role: .cancel) {}
+            } message: { Text("영구 삭제되며 되돌릴 수 없습니다.") }
+        }
+    }
 }

@@ -135,7 +135,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
     private var inkChanged = Set<ObjectIdentifier>()
     private var canvasPage: [ObjectIdentifier: PDFPage] = [:]
     private var writing = true
-    private var pencilOnly = true
+    private var pencilOnly = (UserDefaults.standard.object(forKey: "pencilOnlyDefault") as? Bool) ?? true
     private var tool: Tool = .pen
     private var penColor = UIColor(red: 0.86, green: 0.22, blue: 0.18, alpha: 1)
     private var penWidth: CGFloat = 2

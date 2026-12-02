@@ -174,13 +174,67 @@ final class Library: ObservableObject {
         return item(dest)
     }
 
+    // MARK: 휴지통: a deleted note goes into the hidden ".Trash" folder (with where it came from) until it is restored or the trash is emptied
+
+    static var trashFolder: URL { Library.folder.appendingPathComponent(".Trash") }
+    private var trashOrigins: [String: String] {
+        get { (defaults.dictionary(forKey: "trashOrigins") as? [String: String]) ?? [:] }
+        set { defaults.set(newValue, forKey: "trashOrigins") }
+    }
+
+    func trashItems() -> [NoteItem] {
+        _ = version
+        return contents(of: Library.trashFolder)
+    }
+
     func delete(_ n: NoteItem) {
-        try? FileManager.default.removeItem(at: n.url)
+        let fm = FileManager.default
+        try? fm.createDirectory(at: Library.trashFolder, withIntermediateDirectories: true)
+        let dest = freeURL(n.isFolder ? n.title : n.title, in: Library.trashFolder, ext: n.isFolder ? "" : "pdf")
+        do {
+            try fm.moveItem(at: n.url, to: dest)
+            var o = trashOrigins
+            o[dest.lastPathComponent] = n.rel
+            trashOrigins = o
+        } catch { try? fm.removeItem(at: n.url) }
+        forgetNote(n)
+    }
+
+    private func forgetNote(_ n: NoteItem) {
         thumbs.removeObject(forKey: n.url as NSURL)
         favorites = favorites.filter { $0 != n.rel && !$0.hasPrefix(n.rel + "/") }
         recents.removeAll { $0 == n.rel || $0.hasPrefix(n.rel + "/") }
         notebooks.remove(n.rel)
         save(); reload()
+    }
+
+    /// back to the folder it came from (the Documents folder if that is gone)
+    func restore(_ n: NoteItem) {
+        let fm = FileManager.default
+        let rel = trashOrigins[n.url.lastPathComponent]
+        var dir = Library.folder
+        if let rel {
+            let parent = Library.folder.appendingPathComponent((rel as NSString).deletingLastPathComponent)
+            try? fm.createDirectory(at: parent, withIntermediateDirectories: true)
+            dir = parent
+        }
+        let dest = freeURL(n.title, in: dir, ext: n.isFolder ? "" : "pdf")
+        try? fm.moveItem(at: n.url, to: dest)
+        var o = trashOrigins; o[n.url.lastPathComponent] = nil; trashOrigins = o
+        reload()
+    }
+
+    func deleteForever(_ n: NoteItem) {
+        try? FileManager.default.removeItem(at: n.url)
+        var o = trashOrigins; o[n.url.lastPathComponent] = nil; trashOrigins = o
+        thumbs.removeObject(forKey: n.url as NSURL)
+        reload()
+    }
+
+    func emptyTrash() {
+        for n in trashItems() { try? FileManager.default.removeItem(at: n.url) }
+        trashOrigins = [:]
+        reload()
     }
 
     func rename(_ n: NoteItem, to name: String) {
