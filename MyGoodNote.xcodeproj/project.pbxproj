@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		010BD238325AA5DFBB36465B /* Library.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A36447270FF09FCA1439C17 /* Library.swift */; };
+		2C35681CD10D11498F391817 /* OCRIndex.swift in Sources */ = {isa = PBXBuildFile; fileRef = C99A684F4549598E400397FD /* OCRIndex.swift */; };
 		48F0DE3DA59EFC19BECF88B2 /* GoodNotesConverter.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1121F67DA7ADAB31F567B2A /* GoodNotesConverter.swift */; };
 		8E7782974C47FF191252E31F /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A17FE79F3E7F9881D56256D3 /* Assets.xcassets */; };
 		9152A9412278295E9DA1E63E /* ZoomWriting.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5EE5C0643B1F4C60E3DA9E59 /* ZoomWriting.swift */; };
@@ -37,6 +38,7 @@
 		A17FE79F3E7F9881D56256D3 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		B1121F67DA7ADAB31F567B2A /* GoodNotesConverter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GoodNotesConverter.swift; sourceTree = "<group>"; };
 		B6466E65350C3A28E28435DA /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		C99A684F4549598E400397FD /* OCRIndex.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OCRIndex.swift; sourceTree = "<group>"; };
 		CD4297B14F0F4343FF00DE0D /* Dictation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Dictation.swift; sourceTree = "<group>"; };
 		E097624AE87CBD385D579FBC /* Panels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Panels.swift; sourceTree = "<group>"; };
 		F46AC443830F0DFE121F7899 /* GoodNotes5.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GoodNotes5.swift; sourceTree = "<group>"; };
@@ -78,6 +80,7 @@
 				2FA63C7C2584B20042D21E94 /* MyGoodNoteApp.swift */,
 				3DB8E44A1CC321F5FFA2F530 /* Notebook.swift */,
 				5BC90D3F737866EC4844E155 /* NoteController.swift */,
+				C99A684F4549598E400397FD /* OCRIndex.swift */,
 				E097624AE87CBD385D579FBC /* Panels.swift */,
 				5EE5C0643B1F4C60E3DA9E59 /* ZoomWriting.swift */,
 			);
@@ -174,6 +177,7 @@
 				E526B308F8F98589E9FCFBE8 /* MyGoodNoteApp.swift in Sources */,
 				DD248FB8E8E0655A0CD286CA /* NoteController.swift in Sources */,
 				94A0FCC2EACD324B04401B58 /* Notebook.swift in Sources */,
+				2C35681CD10D11498F391817 /* OCRIndex.swift in Sources */,
 				F4983D2C9EE970B5C79457E9 /* Panels.swift in Sources */,
 				9152A9412278295E9DA1E63E /* ZoomWriting.swift in Sources */,
 			);
