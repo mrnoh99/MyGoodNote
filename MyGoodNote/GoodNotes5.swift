@@ -134,7 +134,7 @@ extension GoodNotesConverter {
                 guard var p = src.page(at: i) else { continue }
                 if !pl.images.isEmpty {
                     let (np, placed) = withImages(p, pl.images, canvasWidth: pl.width)
-                    unsupported["이미지 읽기 실패", default: 0] += pl.images.count - placed
+                    if pl.images.count > placed { unsupported["이미지 읽기 실패", default: 0] += pl.images.count - placed }
                     if let np { src.removePage(at: i); src.insert(np, at: i); p = np; r.images += placed }
                 }
                 r.strokes += addInk(pl.ink, to: p, canvasWidth: pl.width)
@@ -160,7 +160,7 @@ extension GoodNotesConverter {
                 var target = page
                 if !pl.images.isEmpty {
                     let (np, placed) = withImages(page, pl.images, canvasWidth: pl.width)
-                    unsupported["이미지 읽기 실패", default: 0] += pl.images.count - placed
+                    if pl.images.count > placed { unsupported["이미지 읽기 실패", default: 0] += pl.images.count - placed }
                     if let np { target = np; r.images += placed }
                 }
                 doc.insert(target, at: doc.pageCount)

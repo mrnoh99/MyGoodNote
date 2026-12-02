@@ -173,7 +173,7 @@ enum GoodNotesConverter {
                 guard var p = src.page(at: idx) else { continue }
                 if !ink.images.isEmpty {
                     let (np, placed) = withImages(p, ink.images)
-                    unsupported["이미지 읽기 실패", default: 0] += ink.images.count - placed
+                    if ink.images.count > placed { unsupported["이미지 읽기 실패", default: 0] += ink.images.count - placed }
                     if let np { src.removePage(at: idx); src.insert(np, at: idx); p = np; r.images += placed }
                 }
                 if firstInkIdx == nil, ink.strokes.contains(where: { $0.points.count >= 2 }) { firstInkIdx = idx }
@@ -211,7 +211,7 @@ enum GoodNotesConverter {
                 }
                 if let im = ink?.images, !im.isEmpty {
                     let (np, placed) = withImages(page, im)
-                    unsupported["이미지 읽기 실패", default: 0] += im.count - placed
+                    if im.count > placed { unsupported["이미지 읽기 실패", default: 0] += im.count - placed }
                     if let np { target = np; r.images += placed }
                 }
                 doc.insert(target, at: doc.pageCount)

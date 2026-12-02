@@ -82,7 +82,7 @@ final class ImportModel: ObservableObject {
 
     static let folderName = "GoodNotes 가져옴"
     /// 진단에 찍어 어느 빌드인지 알아보기 위한 표식 (기능을 바꿀 때마다 올립니다)
-    static let buildTag = "r40 글상자 지우개·색 유지"
+    static let buildTag = "r41 중복 폴더·이미지 메시지 정리"
 
     /// 가져올 파일 하나를 넘겨주는 함수: (파일, 가져온 뒤의 상대 경로, 이 앱이 만든 임시 파일인지)
     typealias Emit = (_ url: URL, _ rel: String, _ owned: Bool) -> Void
@@ -280,9 +280,19 @@ final class ImportModel: ObservableObject {
             var groups: [String: [(entry: Entry, parts: [String])]] = [:]
             var pdfs: [(entry: Entry, parts: [String])] = []
             var nested: [(entry: Entry, parts: [String])] = []
+            // 압축 이름과 같은 최상위 폴더가 하나뿐이면 그 단계는 한 번만 만듭니다(All.zip → All/All 방지)
+            var tops = Set<String>()
+            for entry in archive where entry.type == .file {
+                let ps = ImportModel.safeParts(entry.path).filter { $0 != "" }
+                if ps.contains("__MACOSX") || (ps.last?.hasPrefix("._") ?? true) { continue }
+                tops.insert(ImportModel.fixName(ps[0]))
+                if tops.count > 1 { break }
+            }
+            let stripTop = depth == 0 && tops.count == 1 && prefix.last.map { tops.contains($0) } == true
             for entry in archive where entry.type == .file {
                 // 압축 안의 이름도 깨져 있거나 너무 길 수 있어 풀기 전에 바로잡습니다(길면 폴더를 만들지 못합니다)
-                let parts = ImportModel.safeParts(entry.path).map { ImportModel.fixName($0) }
+                var parts = ImportModel.safeParts(entry.path).map { ImportModel.fixName($0) }
+                if stripTop && parts.count > 1 { parts.removeFirst() }
                 guard let last = parts.last else { continue }
                 if parts.contains("__MACOSX") || last.hasPrefix("._") { continue }
                 let ext = (last as NSString).pathExtension.lowercased()
