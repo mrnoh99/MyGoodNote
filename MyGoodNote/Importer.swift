@@ -2,6 +2,7 @@ import CryptoKit
 import Foundation
 import PDFKit
 import SwiftUI
+import os
 import UIKit
 import UniformTypeIdentifiers
 import ZIPFoundation
@@ -57,7 +58,7 @@ final class ImportModel: ObservableObject {
     /// 새 문서를 시작: 건너뛰기 표시는 지우고 시각을 기록
     /// where the import is, kept on disk before each step: if the app dies there, the next 진단 says which document (and which PDF inside it) it was
     static func crumb(_ s: String?) {
-        if let s { UserDefaults.standard.set(s, forKey: "importCrumb") } else { UserDefaults.standard.removeObject(forKey: "importCrumb") }
+        if let s { UserDefaults.standard.set(s + " · 남은 메모리 \(os_proc_available_memory() / 1_048_576)MB", forKey: "importCrumb") } else { UserDefaults.standard.removeObject(forKey: "importCrumb") }
         UserDefaults.standard.synchronize()
     }
     static var crumbDoc = ""
@@ -91,7 +92,7 @@ final class ImportModel: ObservableObject {
 
     static let folderName = "GoodNotes 가져옴"
     /// 진단에 찍어 어느 빌드인지 알아보기 위한 표식 (기능을 바꿀 때마다 올립니다)
-    static let buildTag = "r57 큰 파일 표지는 가볍게·휴지통 보강"
+    static let buildTag = "r58 멈춤 기록에 남은 메모리 표시"
 
     /// 가져올 파일 하나를 넘겨주는 함수: (파일, 가져온 뒤의 상대 경로, 이 앱이 만든 임시 파일인지)
     typealias Emit = (_ url: URL, _ rel: String, _ owned: Bool) -> Void
