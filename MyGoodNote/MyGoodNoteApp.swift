@@ -40,6 +40,7 @@ final class LibraryUI: ObservableObject {
     @Published var renaming: NoteItem?
     @Published var newName = ""
     @Published var moving: NoteItem?
+    @Published var movingGroup: MoveGroup?
     @Published var message: String?
 
     func open(_ n: NoteItem, _ lib: Library) {
@@ -62,24 +63,28 @@ final class LibraryUI: ObservableObject {
 
     /// a note that was renamed or deleted is no longer the tab's file
     /// a note goes out as the PDF it is, a folder as a zip of what is in it: the system's share sheet (AirDrop, Files, mail …)
-    func export(_ n: NoteItem) {
+    func export(_ n: NoteItem) { export([n]) }
+
+    func export(_ list: [NoteItem]) {
         DispatchQueue.global(qos: .userInitiated).async {
-            var out = n.url
-            if n.isFolder {
-                let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("export-\(UUID().uuidString)")
-                try? FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
-                let zip = tmp.appendingPathComponent(n.title + ".zip")
-                do { try FileManager.default.zipItem(at: n.url, to: zip, shouldKeepParent: true) } catch {
-                    DispatchQueue.main.async { self.message = "내보내지 못했습니다: \(error.localizedDescription)" }
-                    return
-                }
-                out = zip
+            var out: [URL] = []
+            for n in list {
+                if n.isFolder {
+                    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("export-\(UUID().uuidString)")
+                    try? FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+                    let zip = tmp.appendingPathComponent(n.title + ".zip")
+                    do { try FileManager.default.zipItem(at: n.url, to: zip, shouldKeepParent: true) } catch {
+                        DispatchQueue.main.async { self.message = "내보내지 못했습니다: \(error.localizedDescription)" }
+                        return
+                    }
+                    out.append(zip)
+                } else { out.append(n.url) }
             }
             DispatchQueue.main.async {
                 guard let root = UIApplication.shared.connectedScenes.compactMap({ ($0 as? UIWindowScene)?.keyWindow }).first?.rootViewController else { return }
                 var top = root
                 while let p = top.presentedViewController { top = p }
-                let vc = UIActivityViewController(activityItems: [out], applicationActivities: nil)
+                let vc = UIActivityViewController(activityItems: out, applicationActivities: nil)
                 vc.popoverPresentationController?.sourceView = top.view
                 vc.popoverPresentationController?.sourceRect = CGRect(x: top.view.bounds.midX, y: top.view.bounds.midY, width: 1, height: 1)
                 vc.popoverPresentationController?.permittedArrowDirections = []
@@ -129,7 +134,8 @@ struct RootView: View {
             Button("취소", role: .cancel) { ui.renaming = nil }
         }
         .alert(ui.message ?? "", isPresented: Binding(get: { ui.message != nil }, set: { if !$0 { ui.message = nil } })) { Button("확인") {} }
-        .sheet(item: $ui.moving) { n in MoveSheet(item: n) }
+        .sheet(item: $ui.moving) { n in MoveSheet(items: [n]) }
+        .sheet(item: $ui.movingGroup) { g in MoveSheet(items: g.items) }
         .sheet(isPresented: $ui.showImport, onDismiss: { UserDefaults.standard.set(true, forKey: "setupDone"); ui.firstRun = false; library.reload() }) {
             ImportSheet(firstRun: ui.firstRun, start: ui.importStart)
         }
@@ -283,6 +289,8 @@ struct DocumentsTab: View {
     @State private var folderName = ""
     @State private var pickingImages = false
     @State private var showTemplate = false
+    @State private var selecting = false
+    @State private var selected = Set<URL>()
     @State private var showSettings = false
     @State private var showTrash = false
     @State private var showAbout = false
@@ -302,12 +310,49 @@ struct DocumentsTab: View {
         }
     }
 
-    private func tap(_ n: NoteItem) { if n.isFolder { path.append(n.url) } else { ui.open(n, library) } }
+    private func tap(_ n: NoteItem) {
+        if selecting { if selected.contains(n.url) { selected.remove(n.url) } else { selected.insert(n.url) }; return }
+        if n.isFolder { path.append(n.url) } else { ui.open(n, library) }
+    }
+
+    private var chosen: [NoteItem] { items.filter { selected.contains($0.url) } }
+
+    /// 선택 mode (the dashed check button): the rows get circles; 보내기 · 복제 · 이동 · 휴지통 work on the chosen ones
+    private var selectionBar: some View {
+        VStack(spacing: 14) {
+            HStack {
+                Button { selected = selected.count == items.count ? [] : Set(items.map { $0.url }) } label: {
+                    Text(selected.count == items.count && !items.isEmpty ? "선택 해제" : "전체 선택").font(.system(size: 18)).foregroundStyle(.white)
+                        .padding(.horizontal, 18).frame(height: 44).background(Capsule().fill(barFill))
+                }
+                Spacer()
+                Text(selected.isEmpty ? (path.last?.lastPathComponent ?? "문서") : "\(selected.count)개 선택").font(.system(size: 20, weight: .semibold))
+                Spacer()
+                Button { selecting = false; selected = [] } label: {
+                    Image(systemName: "checkmark").font(.system(size: 22, weight: .bold)).foregroundStyle(.white).frame(width: 52, height: 52).background(Circle().fill(accent))
+                }
+            }
+            HStack(spacing: 60) {
+                actionButton("보내기", "square.and.arrow.up") { ui.export(chosen) }
+                actionButton("복제", "plus.square.on.square") { for n in chosen { library.duplicate(n) }; selected = [] }
+                actionButton("이동", "folder") { ui.movingGroup = MoveGroup(items: chosen); selected = [] }
+                actionButton("휴지통", "trash") { for n in chosen { ui.forget(n); library.delete(n) }; selected = [] }
+            }
+        }
+    }
+
+    private func actionButton(_ title: String, _ symbol: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 4) { Image(systemName: symbol).font(.system(size: 24)); Text(title).font(.system(size: 13)) }
+                .foregroundStyle(selected.isEmpty ? Color(white: 0.45) : Color.white).frame(width: 64)
+        }
+        .disabled(selected.isEmpty)
+    }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                HStack {
+                if selecting { selectionBar.padding(.top, 50) } else { HStack {
                     if !path.isEmpty {
                         Button { path.removeLast() } label: { Image(systemName: "chevron.left").font(.system(size: 22, weight: .semibold)) }.padding(.trailing, 8)
                     }
@@ -323,6 +368,7 @@ struct DocumentsTab: View {
                             Button { picking = true } label: { Label("PDF 한 개를 이 폴더로", systemImage: "doc.badge.plus") }
                         } label: { Image(systemName: "square.and.arrow.down") }
                         Button { folderName = ""; naming = true } label: { Image(systemName: "folder.badge.plus") }
+                        Button { selecting = true; selected = [] } label: { Image(systemName: "checkmark.circle") }
                         Menu {
                             Button { showTemplate = true } label: { Label("노트북 템플릿", systemImage: "rectangle.on.rectangle.angled") }
                             Button { showSettings = true } label: { Label("설정", systemImage: "slider.horizontal.3") }
@@ -332,8 +378,8 @@ struct DocumentsTab: View {
                         } label: { Image(systemName: "gearshape") }
                     }
                 }
-                .padding(.top, 70)
-                HStack {
+                .padding(.top, 70) }
+                if !selecting { HStack {
                     Spacer()
                     Picker("", selection: $sort) { Text("날짜").tag(0); Text("이름").tag(1); Text("유형").tag(2) }
                         .pickerStyle(.segmented).frame(width: 330)
@@ -344,9 +390,9 @@ struct DocumentsTab: View {
                         Image(systemName: grid ? "square.grid.2x2" : "list.bullet").font(.system(size: 20)).foregroundStyle(grid ? Color.white : accent)
                             .frame(width: 44, height: 36)
                     }
-                }
-                newRow
-                if grid {
+                } }
+                if !selecting { newRow }
+                if grid && !selecting {
                     CoverGrid(items: items, onTap: tap).padding(.horizontal, -24)
                 } else {
                     ForEach(items) { n in row(n) }
@@ -431,6 +477,10 @@ struct DocumentsTab: View {
         VStack(spacing: 0) {
             Divider().overlay(Color(white: 0.25))
             HStack(spacing: 16) {
+                if selecting {
+                    Image(systemName: selected.contains(n.url) ? "checkmark.circle.fill" : "circle").font(.system(size: 28))
+                        .foregroundStyle(selected.contains(n.url) ? accent : Color(white: 0.4))
+                }
                 Button { tap(n) } label: {
                     HStack(spacing: 16) {
                         Cover(item: n, height: 84).frame(width: 88)
@@ -443,8 +493,8 @@ struct DocumentsTab: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                Menu { ItemMenu(item: n) } label: { Image(systemName: "chevron.down").font(.system(size: 20, weight: .medium)).frame(width: 44, height: 44) }
-                if !n.isFolder {
+                if !selecting { Menu { ItemMenu(item: n) } label: { Image(systemName: "chevron.down").font(.system(size: 20, weight: .medium)).frame(width: 44, height: 44) } }
+                if !n.isFolder && !selecting {
                     Button { library.toggleFavorite(n) } label: {
                         Image(systemName: library.favorites.contains(n.rel) ? "star.fill" : "star").font(.system(size: 22)).frame(width: 44, height: 44)
                     }
@@ -643,71 +693,39 @@ struct NewNoteSheet: View {
     }
 }
 
+struct MoveGroup: Identifiable { let id = UUID(); let items: [NoteItem] }
+
 struct MoveSheet: View {
     @EnvironmentObject var library: Library
     @Environment(\.dismiss) var dismiss
-    let item: NoteItem
+    let items: [NoteItem]
 
     private var folders: [NoteItem] {
         var out: [NoteItem] = []
+        let moving = Set(items.map { $0.url.standardizedFileURL.path })
         func walk(_ d: URL) {
-            for i in library.contents(of: d) where i.isFolder && i.url != item.url { out.append(i); walk(i.url) }
+            for i in library.contents(of: d) where i.isFolder && !moving.contains(i.url.standardizedFileURL.path) { out.append(i); walk(i.url) }
         }
         walk(Library.folder)
         return out
     }
 
+    private func go(_ dir: URL?) { for n in items { library.move(n, to: dir) }; dismiss() }
+
     var body: some View {
         NavigationStack {
             List {
-                Button { library.move(item, to: nil); dismiss() } label: { Label("문서", systemImage: "square.grid.3x3.fill") }
+                Button { go(nil) } label: { Label("문서", systemImage: "square.grid.3x3.fill") }
                 ForEach(folders) { f in
-                    Button { library.move(item, to: f.url); dismiss() } label: { Label(f.rel, systemImage: "folder") }
+                    Button { go(f.url) } label: { Label(f.rel, systemImage: "folder") }
                 }
             }
-            .navigationTitle("\(item.title) 이동")
+            .navigationTitle(items.count == 1 ? "\(items[0].title) 이동" : "\(items.count)개 이동")
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("취소") { dismiss() } } }
         }
         .presentationDetents([.medium])
     }
 }
-
-/// the writing screen (NoteController) as a SwiftUI view
-struct NoteScreen: UIViewControllerRepresentable {
-    let item: NoteItem
-    let tabs: [NoteItem]
-    let onClose: () -> Void
-    @EnvironmentObject var ui: LibraryUI
-
-    func makeUIViewController(context: Context) -> UIViewController {
-        let url = item.url
-        let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
-        // read into memory, not from the file: PDFKit reads a URL-opened file lazily while it draws, and a save changes that file under it
-        let opened: PDFDocument?
-        if size > 0 && size <= 400 * 1024 * 1024, let data = try? Data(contentsOf: url) { opened = PDFDocument(data: data) } else { opened = PDFDocument(url: url) }
-        guard let doc = opened, !doc.isLocked else {
-            let a = UIViewController()
-            a.view.backgroundColor = .systemBackground
-            DispatchQueue.main.async { onClose() }
-            return a
-        }
-        let vc = NoteController(doc: doc, path: url.path, title: item.title, coordinated: false)
-        vc.onClose = onClose
-        vc.tabs = tabs.map { NoteController.TabInfo(id: $0.url, title: $0.title) }
-        vc.activeTab = url
-        vc.onTab = { [ui] action in
-            switch action {
-            case .select(let u): ui.select(u)
-            case .close(let u): ui.closeTab(u)
-            case .new: break
-            }
-        }
-        return vc
-    }
-
-    func updateUIViewController(_ vc: UIViewController, context: Context) {}
-}
-
 
 // MARK: 설정 · 휴지통
 

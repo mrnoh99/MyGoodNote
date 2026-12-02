@@ -249,10 +249,20 @@ final class Library: ObservableObject {
         save(); reload()
     }
 
+    /// a copy next to it ("… 복사본")
+    @discardableResult
+    func duplicate(_ n: NoteItem) -> NoteItem? {
+        let dest = freeURL(n.title + " 복사본", in: n.url.deletingLastPathComponent(), ext: n.isFolder ? "" : "pdf")
+        do { try FileManager.default.copyItem(at: n.url, to: dest) } catch { return nil }
+        if notebooks.contains(n.rel) { notebooks.insert(Library.rel(dest)); save() }
+        reload()
+        return item(dest)
+    }
+
     /// a note moved into a folder (nil: the Documents folder itself)
     func move(_ n: NoteItem, to dir: URL?) {
         let target = dir ?? Library.folder
-        guard target.standardizedFileURL != n.url.deletingLastPathComponent().standardizedFileURL, target.standardizedFileURL != n.url.standardizedFileURL else { return }
+        guard target.standardizedFileURL != n.url.deletingLastPathComponent().standardizedFileURL, target.standardizedFileURL != n.url.standardizedFileURL, !(n.isFolder && (target.standardizedFileURL.path + "/").hasPrefix(n.url.standardizedFileURL.path + "/")) else { return }
         let dest = freeURL(n.title, in: target, ext: n.isFolder ? "" : "pdf")
         try? FileManager.default.moveItem(at: n.url, to: dest)
         let old = n.rel, new = Library.rel(dest)
