@@ -15,6 +15,7 @@
 		B1F626CEFA2B225780C2A296 /* ZIPFoundation in Frameworks */ = {isa = PBXBuildFile; productRef = 35EA67A9E70717FBF25B4176 /* ZIPFoundation */; };
 		B683FDB29B686AFC55D177E4 /* Importer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2CEE08DF916667E4B18E3187 /* Importer.swift */; };
 		C4F70F01125691D627E9E6EA /* BPlist.swift in Sources */ = {isa = PBXBuildFile; fileRef = 711FA18AD48B8577D5EA1A63 /* BPlist.swift */; };
+		D4E492F0F030D34A2AE65A28 /* Capture.swift in Sources */ = {isa = PBXBuildFile; fileRef = 130BB9CCFC801756E10E5479 /* Capture.swift */; };
 		D72B5F179BE90A93F0C40FE5 /* Dictation.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD4297B14F0F4343FF00DE0D /* Dictation.swift */; };
 		DD248FB8E8E0655A0CD286CA /* NoteController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5BC90D3F737866EC4844E155 /* NoteController.swift */; };
 		DFFED135137EE803AD748434 /* GoodNotes5.swift in Sources */ = {isa = PBXBuildFile; fileRef = F46AC443830F0DFE121F7899 /* GoodNotes5.swift */; };
@@ -23,6 +24,7 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		130BB9CCFC801756E10E5479 /* Capture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Capture.swift; sourceTree = "<group>"; };
 		22D9B0D8A31877367BE16A80 /* MyGoodNote.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = MyGoodNote.entitlements; sourceTree = "<group>"; };
 		2CEE08DF916667E4B18E3187 /* Importer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Importer.swift; sourceTree = "<group>"; };
 		2FA63C7C2584B20042D21E94 /* MyGoodNoteApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MyGoodNoteApp.swift; sourceTree = "<group>"; };
@@ -65,6 +67,7 @@
 			children = (
 				A17FE79F3E7F9881D56256D3 /* Assets.xcassets */,
 				711FA18AD48B8577D5EA1A63 /* BPlist.swift */,
+				130BB9CCFC801756E10E5479 /* Capture.swift */,
 				CD4297B14F0F4343FF00DE0D /* Dictation.swift */,
 				F46AC443830F0DFE121F7899 /* GoodNotes5.swift */,
 				B1121F67DA7ADAB31F567B2A /* GoodNotesConverter.swift */,
@@ -162,6 +165,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				C4F70F01125691D627E9E6EA /* BPlist.swift in Sources */,
+				D4E492F0F030D34A2AE65A28 /* Capture.swift in Sources */,
 				D72B5F179BE90A93F0C40FE5 /* Dictation.swift in Sources */,
 				DFFED135137EE803AD748434 /* GoodNotes5.swift in Sources */,
 				48F0DE3DA59EFC19BECF88B2 /* GoodNotesConverter.swift in Sources */,
