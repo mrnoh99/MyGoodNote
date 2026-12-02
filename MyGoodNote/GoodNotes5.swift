@@ -64,7 +64,11 @@ extension GoodNotesConverter {
         func loadDoc(_ id: String) -> PDFDocument? {
             if let d = docs[id] { return d }
             let u = attachmentURL(id)
-            guard fm.fileExists(atPath: u.path), let d = PDFDocument(url: u) else { return nil }
+            guard fm.fileExists(atPath: u.path) else { return nil }
+            let bytes = (try? fm.attributesOfItem(atPath: u.path)[.size] as? Int) ?? 0
+            ImportModel.crumb("문서 \(ImportModel.crumbDoc) · 안의 PDF 열기 \(u.lastPathComponent) \(ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file))")
+            guard let d = PDFDocument(url: u) else { return nil }
+            ImportModel.crumb("문서 \(ImportModel.crumbDoc) · PDF 열기 끝")
             docs[id] = d; urls[id] = u
             return d
         }
