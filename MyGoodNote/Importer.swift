@@ -92,7 +92,7 @@ final class ImportModel: ObservableObject {
 
     static let folderName = "GoodNotes 가져옴"
     /// 진단에 찍어 어느 빌드인지 알아보기 위한 표식 (기능을 바꿀 때마다 올립니다)
-    static let buildTag = "r58 멈춤 기록에 남은 메모리 표시"
+    static let buildTag = "r59 멈춤 기록을 화면에 표시"
 
     /// 가져올 파일 하나를 넘겨주는 함수: (파일, 가져온 뒤의 상대 경로, 이 앱이 만든 임시 파일인지)
     typealias Emit = (_ url: URL, _ rel: String, _ owned: Bool) -> Void
@@ -723,6 +723,15 @@ struct ImportSheet: View {
                                                  : "iCloud를 쓸 수 없어 이 기기에만 저장합니다. 설정 앱에서 iCloud Drive를 켜면 다음 실행부터 자료 폴더가 만들어집니다.")
                             .font(.subheadline)
                     }
+                    if !model.running, let c = UserDefaults.standard.string(forKey: "importCrumb") {
+                        // the app was closed in the middle of an import: where it was (kept on disk before each step)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Label("지난 가져오기가 끝나지 않고 멈췄습니다 (앱이 죽었을 수 있음)", systemImage: "exclamationmark.triangle.fill").font(.subheadline.bold()).foregroundStyle(.orange)
+                            Text("마지막 위치: \(c)").font(.footnote).textSelection(.enabled)
+                            Button("이 기록 지우기") { ImportModel.crumb(nil); copiedNote.toggle() }.font(.footnote)
+                        }
+                        .padding(12).background(RoundedRectangle(cornerRadius: 10).fill(Color.orange.opacity(0.15)))
+                    }
                     Divider()
                     Text("GoodNotes에서 가져오기").font(.headline)
                     DisclosureGroup(isExpanded: $showHelp) { help } label: { Text("GoodNotes에서 PDF로 내보내는 방법").font(.subheadline.bold()) }
@@ -761,7 +770,7 @@ struct ImportSheet: View {
                         }
                     }
                     if !model.pairs.isEmpty { pairsView }
-                    if model.running || model.finished || !model.log.isEmpty { diagnosticsButtons }
+                    if model.running || model.finished || !model.log.isEmpty || UserDefaults.standard.string(forKey: "importCrumb") != nil { diagnosticsButtons }
 
                     Toggle(isOn: $model.overwrite) {
                         VStack(alignment: .leading, spacing: 2) {
