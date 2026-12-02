@@ -74,7 +74,9 @@ extension GoodNotesConverter {
         }
 
         // 쪽마다: 배경(어느 PDF의 몇 번째 쪽인지)과 필기
-        struct Plan { var src: PDFDocument?; var index: Int; var width: CGFloat; var height: CGFloat; var ink: [Stroke]; var images: [PageImage] }
+        struct Plan { var src: PDFDocument?; var index: Int; var width: CGFloat; var height: CGFloat; var ink: [Stroke]; var images: [PageImage]; var big: String? = nil }
+        // 아주 큰 배경 PDF(100MB 넘음)는 바로 열지 않고(PDFKit이 통째로 읽다가 죽을 수 있음) 쪽 수와 크기만 가볍게 읽어 둠
+        var cgDocs: [String: CGPDFDocument] = [:]
         var plans: [Plan] = []
         var unsupported: [String: Int] = [:]
         var inkFailed = 0
@@ -84,7 +86,17 @@ extension GoodNotesConverter {
             let t = p.template.flatMap { templates[$0] } ?? G5Template()
             var src: PDFDocument?
             var idx = 0
-            if let a = t.attachment, let d = loadDoc(a) {
+            var bigID: String?
+            var bigSize: CGRect?
+            if let a = t.attachment, ((try? fm.attributesOfItem(atPath: attachmentURL(a).path)[.size] as? Int) ?? 0) > 100_000_000 {
+                if cgDocs[a] == nil { cgDocs[a] = CGPDFDocument(attachmentURL(a) as CFURL) }
+                if let cg = cgDocs[a] {
+                    bigID = a
+                    if let pn = t.pdfPage, pn >= 1, pn <= cg.numberOfPages { idx = pn - 1 }
+                    bigSize = cg.page(at: idx + 1)?.getBoxRect(.cropBox)
+                }
+            }
+            if bigID == nil, let a = t.attachment, let d = loadDoc(a) {
                 src = d
                 if let pn = t.pdfPage, pn >= 1, pn <= d.pageCount { idx = pn - 1 }
                 if d.pageCount > 1 && dumpBudget["G5 PDF 쪽"] ?? 0 < 3 {
@@ -92,7 +104,7 @@ extension GoodNotesConverter {
                     r.dumps.append("구조 G5 템플릿 PDF쪽수=\(d.pageCount) 필드5=\(t.pdfPage.map(String.init) ?? "없음") → 쪽 \(idx + 1)")
                 }
             }
-            let srcW = src?.page(at: idx)?.bounds(for: .cropBox)
+            let srcW = src?.page(at: idx)?.bounds(for: .cropBox) ?? bigSize
             let w = t.width > 0 ? t.width : (srcW.map { $0.width * canvasScale } ?? 833)
             let h = t.height > 0 ? t.height : (srcW.map { $0.height * canvasScale } ?? 1078)
             var ink: [Stroke] = []
@@ -103,8 +115,23 @@ extension GoodNotesConverter {
                     if let got = readG5Ink(nf, attachment: attachmentURL, unsupported: &unsupported, dumps: &r.dumps) { ink = got.strokes; images = got.images } else { inkFailed += 1 }
                 }
             }
-            plans.append(Plan(src: src, index: idx, width: w, height: h, ink: ink, images: images))
+            plans.append(Plan(src: src, index: idx, width: w, height: h, ink: ink, images: images, big: bigID))
         }
+
+        // 큰 PDF: 필기·그림이 없고 쪽 구성이 그대로면 원본 파일을 그냥 복사 (PDFKit으로 열지 않음). 아니면 그제서야 엽니다.
+        if let first = plans.first?.big, plans.allSatisfy({ $0.big == first }) {
+            let u = attachmentURL(first)
+            if plans.allSatisfy({ $0.ink.isEmpty && $0.images.isEmpty }), plans.enumerated().allSatisfy({ $0.element.index == $0.offset }), cgDocs[first]?.numberOfPages == plans.count {
+                stepHandler("큰 원본 PDF 복사 중 (\(plans.count)쪽)")
+                try? fm.removeItem(at: out)
+                do { try fm.copyItem(at: u, to: out) } catch {
+                    r.notes.append("원본 PDF를 복사하지 못했습니다: \(error.localizedDescription)")
+                    return r
+                }
+                return finish(pages: plans.count, how: " (큰 원본 그대로)")
+            }
+        }
+        for i in plans.indices { if let b = plans[i].big { plans[i].src = loadDoc(b) } }
 
         // 쪽 구성이 원본 PDF 하나와 같은지(쪽 순서와 개수가 그대로): 그러면 복사하지 않고 원본을 그대로 씁니다
         var same: PDFDocument?
