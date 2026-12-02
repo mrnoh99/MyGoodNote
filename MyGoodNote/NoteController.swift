@@ -544,7 +544,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         let width: Double = tool == .marker ? (markerWidth <= 8 ? 1 : markerWidth <= 14 ? 2 : 4) : Double(penWidth)
         AEPdfNative.post(["type": "ae-native-pdf", "action": "state", "id": hostId, "tool": toolName(), "writing": writing,
                           "color": [Double(r), Double(g), Double(b)], "width": width,
-                          "page": page, "pages": doc.pageCount, "canUndo": um?.canUndo ?? false, "canRedo": um?.canRedo ?? false, "dirty": dirty])
+                          "page": page, "pages": doc.pageCount, "canUndo": (um?.canUndo ?? false) || !ownUndo.isEmpty, "canRedo": (um?.canRedo ?? false) || !ownRedo.isEmpty, "dirty": dirty])
     }
 
     /// a ribbon button pressed in the tab: {cmd:'tool'|'text'|'stop'|'color'|'width'|'mark'|'save'|'undo'|'redo', …}
@@ -882,6 +882,7 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
             c.drawing = d
             settled.insert(ObjectIdentifier(c))
             inkDirty(c)
+            scheduleConvert()
         } else {
             var d = drawings[id] ?? takeInk(of: page)
             d.strokes.append(contentsOf: strokes)
@@ -972,8 +973,8 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         UIView.animate(withDuration: 0.2, animations: { self.view.layoutIfNeeded() }) { _ in if !open { self.thumbs.isHidden = true } }
     }
 
-    @objc private func undoTapped() { activeCanvas()?.undoManager?.undo(); reportState() }
-    @objc private func redoTapped() { activeCanvas()?.undoManager?.redo(); reportState() }
+    @objc private func undoTapped() { if !undoOwn() { activeCanvas()?.undoManager?.undo() }; reportState() }
+    @objc private func redoTapped() { if !redoOwn() { activeCanvas()?.undoManager?.redo() }; reportState() }
 
     private func activeCanvas() -> PKCanvasView? {
         guard let page = pdfView.currentPage else { return canvases.values.first }
@@ -1592,7 +1593,45 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
         c.setNeedsDisplay()
     }
 
-    func canvasViewDidEndUsingTool(_ canvasView: PKCanvasView) { inkDirty(canvasView); reportState() }
+    func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) { convertTimer?.invalidate() }
+    func canvasViewDidEndUsingTool(_ canvasView: PKCanvasView) { inkDirty(canvasView); reportState(); scheduleConvert() }
+
+    // what is written is shown by the page's own crisp view (PencilKit draws it soft when the page is magnified): a moment after the pen rests, the new strokes
+    // are taken from the canvas into it. Undo and redo of them are kept here.
+    private var convertTimer: Timer?
+    private var ownUndo: [(id: ObjectIdentifier, strokes: [ImportedInkView.Stroke])] = []
+    private var ownRedo: [(id: ObjectIdentifier, strokes: [ImportedInkView.Stroke])] = []
+
+    private func scheduleConvert() {
+        convertTimer?.invalidate()
+        guard writing, tool == .pen || tool == .marker else { return }
+        convertTimer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: false) { [weak self] _ in self?.convertPending() }
+    }
+
+    private func convertPending() {
+        for c in canvases.values where !c.drawing.strokes.isEmpty {
+            if let page = canvasPage[ObjectIdentifier(c)] { canvasStrokesToOwn(c, page: page) }
+        }
+        reportState()
+    }
+
+    private func undoOwn() -> Bool {
+        guard let c = activeCanvas(), c.drawing.strokes.isEmpty, let last = ownUndo.last, let page = canvasPage[ObjectIdentifier(c)], ObjectIdentifier(page) == last.id,
+              var model = ownInkModel[last.id], model.count >= last.strokes.count else { return false }
+        model.removeLast(last.strokes.count)
+        ownInkModel[last.id] = model; ownInkEdited.insert(last.id)
+        ownUndo.removeLast(); ownRedo.append(last)
+        refreshOwnView(c, page); markDirty(structural: false); zoomView?.refresh()
+        return true
+    }
+
+    private func redoOwn() -> Bool {
+        guard let c = activeCanvas(), let last = ownRedo.last, let page = canvasPage[ObjectIdentifier(c)], ObjectIdentifier(page) == last.id else { return false }
+        ownInkModel[last.id, default: []].append(contentsOf: last.strokes); ownInkEdited.insert(last.id)
+        ownRedo.removeLast(); ownUndo.append(last)
+        refreshOwnView(c, page); markDirty(structural: false); zoomView?.refresh()
+        return true
+    }
     func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
         // a change by the user (a stroke, undo, erase, lasso); setting the page's ink at first is not one
         if canvasView.window != nil, settled.contains(ObjectIdentifier(canvasView)) { inkDirty(canvasView) }
@@ -2010,9 +2049,16 @@ final class NoteController: UIViewController, PDFPageOverlayViewProvider, PKCanv
             let marker = st.ink.inkType == .marker || st.ink.color.cgColor.alpha < 0.99
             model.append(ImportedInkView.Stroke(points: pts, width: width, color: marker ? st.ink.color.withAlphaComponent(1) : st.ink.color, marker: marker))
         }
+        let addedCount = model.count - (ownInkModel[id]?.count ?? 0)
+        if addedCount > 0 {
+            ownUndo.append((id, Array(model.suffix(addedCount))))
+            if ownUndo.count > 200 { ownUndo.removeFirst() }
+            ownRedo.removeAll()
+        }
         ownInkModel[id] = model
         ownInkEdited.insert(id)
         drawings[id] = PKDrawing()
+        c.undoManager?.removeAllActions() // PencilKit's own undo steps are for strokes that are no longer in it
         c.drawing = PKDrawing()
         refreshOwnView(c, page)
         markDirty(structural: false)
