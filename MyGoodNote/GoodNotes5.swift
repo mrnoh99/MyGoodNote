@@ -1,4 +1,5 @@
 import Foundation
+import os
 import PDFKit
 import UIKit
 
@@ -88,9 +89,20 @@ extension GoodNotesConverter {
         var plans: [Plan] = []
         var unsupported: [String: Int] = [:]
         var inkFailed = 0
+        var skipInk = false
         stepHandler("필기 읽는 중")
         for (n, p) in pages.enumerated() {
             if shouldStop() { r.notes.append("사용자가 이 문서를 건너뛰었습니다 (\(n)/\(pages.count)쪽까지 진행)"); return r }
+            // 어디까지 왔는지와 남은 메모리를 디스크에 적어 둠(앱이 죽으면 다음에 보임). 메모리가 모자라면 그 문서의 필기 읽기를 그만두고 원본만 가져옴
+            if n % 25 == 0 {
+                stepHandler("필기 읽는 중 \(n + 1)/\(pages.count)쪽")
+                ImportModel.crumb("문서 \(ImportModel.crumbDoc) · 필기 읽는 중 \(n + 1)/\(pages.count)쪽")
+            }
+            if !skipInk, os_proc_available_memory() < 400 * 1_048_576 {
+                skipInk = true
+                for i in plans.indices { plans[i].ink = []; plans[i].images = [] }
+                r.notes.append("메모리가 모자라 \(n + 1)/\(pages.count)쪽에서 필기 읽기를 그만두었습니다. 이 문서의 필기는 옮기지 못했습니다.")
+            }
             let t = p.template.flatMap { templates[$0] } ?? G5Template()
             var src: PDFDocument?
             var idx = 0
@@ -118,7 +130,7 @@ extension GoodNotesConverter {
             let h = t.height > 0 ? t.height : (srcW.map { $0.height * canvasScale } ?? 1078)
             var ink: [Stroke] = []
             var images: [PageImage] = []
-            if let noteID = incrementUUID(p.id) {
+            if !skipInk, let noteID = incrementUUID(p.id) {
                 let nf = dir.appendingPathComponent("notes").appendingPathComponent(noteID)
                 if let size = (try? fm.attributesOfItem(atPath: nf.path)[.size] as? Int), size > 0 {
                     if let got = readG5Ink(nf, attachment: attachmentURL, unsupported: &unsupported, dumps: &r.dumps) { ink = got.strokes; images = got.images } else { inkFailed += 1 }
