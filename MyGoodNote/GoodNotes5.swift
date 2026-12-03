@@ -89,7 +89,9 @@ extension GoodNotesConverter {
         var plans: [Plan] = []
         var unsupported: [String: Int] = [:]
         var inkFailed = 0
-        var skipInk = false
+        // a big background PDF is imported as it is (its handwriting is not carried over), so the pages' handwriting is not even read: that is where a big document died
+        var skipInk = templates.values.contains { $0.attachment.map { isBig($0) } ?? false }
+        let bigBook = skipInk
         stepHandler("필기 읽는 중")
         for (n, p) in pages.enumerated() {
             if shouldStop() { r.notes.append("사용자가 이 문서를 건너뛰었습니다 (\(n)/\(pages.count)쪽까지 진행)"); return r }
@@ -148,7 +150,8 @@ extension GoodNotesConverter {
                 }
                 // 필기가 있어도: 이렇게 큰 PDF는 PDFKit이 열다가 앱이 죽으므로 원본만 가져오고, 옮기지 못한 필기는 알림
                 let lost = plans.reduce(0) { $0 + $1.ink.count }, lostImg = plans.reduce(0) { $0 + $1.images.count }
-                if lost + lostImg > 0 { r.notes.append("PDF가 너무 커서(\(ByteCountFormatter.string(fromByteCount: Int64((try? fm.attributesOfItem(atPath: u.path)[.size] as? Int) ?? 0), countStyle: .file))) 필기 \(lost)획, 이미지 \(lostImg)개는 옮기지 못했습니다. 원본 PDF만 가져옵니다.") }
+                if bigBook { r.notes.append("PDF가 너무 커서(\(ByteCountFormatter.string(fromByteCount: Int64((try? fm.attributesOfItem(atPath: u.path)[.size] as? Int) ?? 0), countStyle: .file))) 필기는 읽지 않고 원본 PDF만 가져옵니다.") }
+                else if lost + lostImg > 0 { r.notes.append("PDF가 너무 커서(\(ByteCountFormatter.string(fromByteCount: Int64((try? fm.attributesOfItem(atPath: u.path)[.size] as? Int) ?? 0), countStyle: .file))) 필기 \(lost)획, 이미지 \(lostImg)개는 옮기지 못했습니다. 원본 PDF만 가져옵니다.") }
                 stepHandler("큰 원본 PDF 복사 중 (\(plans.count)쪽)")
                 try? fm.removeItem(at: out)
                 do { try fm.copyItem(at: u, to: out) } catch {
