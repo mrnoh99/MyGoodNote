@@ -77,6 +77,14 @@ extension GoodNotesConverter {
         struct Plan { var src: PDFDocument?; var index: Int; var width: CGFloat; var height: CGFloat; var ink: [Stroke]; var images: [PageImage]; var big: String? = nil }
         // 아주 큰 배경 PDF(100MB 넘음)는 바로 열지 않고(PDFKit이 통째로 읽다가 죽을 수 있음) 쪽 수와 크기만 가볍게 읽어 둠
         var cgDocs: [String: CGPDFDocument] = [:]
+        var cgPages: [String: Int] = [:]
+        var bigCache: [String: Bool] = [:]
+        func isBig(_ id: String) -> Bool {
+            if let b = bigCache[id] { return b }
+            let b = ((try? fm.attributesOfItem(atPath: attachmentURL(id).path)[.size] as? Int) ?? 0) > 100_000_000
+            bigCache[id] = b
+            return b
+        }
         var plans: [Plan] = []
         var unsupported: [String: Int] = [:]
         var inkFailed = 0
@@ -88,12 +96,13 @@ extension GoodNotesConverter {
             var idx = 0
             var bigID: String?
             var bigSize: CGRect?
-            if let a = t.attachment, ((try? fm.attributesOfItem(atPath: attachmentURL(a).path)[.size] as? Int) ?? 0) > 100_000_000 {
-                if cgDocs[a] == nil { cgDocs[a] = CGPDFDocument(attachmentURL(a) as CFURL) }
-                if let cg = cgDocs[a] {
+            if let a = t.attachment, isBig(a) {
+                if cgDocs[a] == nil { cgDocs[a] = CGPDFDocument(attachmentURL(a) as CFURL); cgPages[a] = cgDocs[a]?.numberOfPages ?? 0 }
+                if cgDocs[a] != nil {
                     bigID = a
-                    if let pn = t.pdfPage, pn >= 1, pn <= cg.numberOfPages { idx = pn - 1 }
-                    bigSize = cg.page(at: idx + 1)?.getBoxRect(.cropBox)
+                    if let pn = t.pdfPage, pn >= 1, pn <= cgPages[a] ?? 0 { idx = pn - 1 }
+                    // the page's size is asked of the PDF only when the template does not tell it (each such question walks a big PDF's page tree)
+                    if t.width <= 0 || t.height <= 0 { bigSize = cgDocs[a]?.page(at: idx + 1)?.getBoxRect(.cropBox) }
                 }
             }
             if bigID == nil, let a = t.attachment, let d = loadDoc(a) {
@@ -121,7 +130,7 @@ extension GoodNotesConverter {
         // 큰 PDF: 필기·그림이 없고 쪽 구성이 그대로면 원본 파일을 그냥 복사 (PDFKit으로 열지 않음). 아니면 그제서야 엽니다.
         if let first = plans.first?.big, plans.allSatisfy({ $0.big == first }) {
             let u = attachmentURL(first)
-            if plans.enumerated().allSatisfy({ $0.element.index == $0.offset }), cgDocs[first]?.numberOfPages == plans.count {
+            if plans.enumerated().allSatisfy({ $0.element.index == $0.offset }), cgPages[first] == plans.count {
                 // 필기가 있어도: 이렇게 큰 PDF는 PDFKit이 열다가 앱이 죽으므로 원본만 가져오고, 옮기지 못한 필기는 알림
                 let lost = plans.reduce(0) { $0 + $1.ink.count }, lostImg = plans.reduce(0) { $0 + $1.images.count }
                 if lost + lostImg > 0 { r.notes.append("PDF가 너무 커서(\(ByteCountFormatter.string(fromByteCount: Int64((try? fm.attributesOfItem(atPath: u.path)[.size] as? Int) ?? 0), countStyle: .file))) 필기 \(lost)획, 이미지 \(lostImg)개는 옮기지 못했습니다. 원본 PDF만 가져옵니다.") }
