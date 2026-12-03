@@ -110,8 +110,8 @@ extension GoodNotesConverter {
             var bigSize: CGRect?
             if let a = t.attachment, isBig(a) {
                 if cgDocs[a] == nil { cgDocs[a] = CGPDFDocument(attachmentURL(a) as CFURL); cgPages[a] = cgDocs[a]?.numberOfPages ?? 0 }
+                bigID = a // a big PDF is never opened by PDFKit, whether the light reader could read it or not
                 if cgDocs[a] != nil {
-                    bigID = a
                     if let pn = t.pdfPage, pn >= 1, pn <= cgPages[a] ?? 0 { idx = pn - 1 }
                     // the page's size is asked of the PDF only when the template does not tell it (each such question walks a big PDF's page tree)
                     if t.width <= 0 || t.height <= 0 { bigSize = cgDocs[a]?.page(at: idx + 1)?.getBoxRect(.cropBox) }
@@ -140,9 +140,12 @@ extension GoodNotesConverter {
         }
 
         // 큰 PDF: 필기·그림이 없고 쪽 구성이 그대로면 원본 파일을 그냥 복사 (PDFKit으로 열지 않음). 아니면 그제서야 엽니다.
-        if let first = plans.first?.big, plans.allSatisfy({ $0.big == first }) {
+        if let first = plans.compactMap({ $0.big }).first {
             let u = attachmentURL(first)
-            if plans.enumerated().allSatisfy({ $0.element.index == $0.offset }), cgPages[first] == plans.count {
+            do {
+                if !(plans.allSatisfy({ $0.big == first }) && plans.enumerated().allSatisfy({ $0.element.index == $0.offset }) && cgPages[first] == plans.count) {
+                    r.notes.append("큰 PDF라 쪽 구성을 다시 맞추지 않고 원본 PDF를 그대로 가져옵니다 (GoodNotes의 쪽 추가·삭제·순서는 반영되지 않을 수 있음).")
+                }
                 // 필기가 있어도: 이렇게 큰 PDF는 PDFKit이 열다가 앱이 죽으므로 원본만 가져오고, 옮기지 못한 필기는 알림
                 let lost = plans.reduce(0) { $0 + $1.ink.count }, lostImg = plans.reduce(0) { $0 + $1.images.count }
                 if lost + lostImg > 0 { r.notes.append("PDF가 너무 커서(\(ByteCountFormatter.string(fromByteCount: Int64((try? fm.attributesOfItem(atPath: u.path)[.size] as? Int) ?? 0), countStyle: .file))) 필기 \(lost)획, 이미지 \(lostImg)개는 옮기지 못했습니다. 원본 PDF만 가져옵니다.") }
@@ -155,7 +158,6 @@ extension GoodNotesConverter {
                 return finish(pages: plans.count, how: " (큰 원본 그대로)")
             }
         }
-        for i in plans.indices { if let b = plans[i].big { plans[i].src = loadDoc(b) } }
 
         // 쪽 구성이 원본 PDF 하나와 같은지(쪽 순서와 개수가 그대로): 그러면 복사하지 않고 원본을 그대로 씁니다
         var same: PDFDocument?
