@@ -400,7 +400,7 @@ struct DocumentsTab: View {
                 if items.isEmpty {
                     Text("노트가 없습니다. 신규… 로 새 필기 노트를 만들거나 PDF를 가져오세요.").foregroundStyle(.secondary).padding(.top, 30)
                 }
-                Text("MyGoodNotes — Developed by JaiSung NOH MD 2026").font(.caption2).foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(.vertical, 20)
+                Text("MyGoodNotes — Developed by JaiSung NOH MD 2026\n버전 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") · 빌드 \(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?") (\(ImportModel.buildTag))").multilineTextAlignment(.center).font(.caption2).foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(.vertical, 20)
                 Color.clear.frame(height: 80)
             }
             .padding(.horizontal, 24)
