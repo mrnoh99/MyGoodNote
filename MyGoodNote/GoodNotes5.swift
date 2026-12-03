@@ -92,6 +92,20 @@ extension GoodNotesConverter {
         // a big background PDF is imported as it is (its handwriting is not carried over), so the pages' handwriting is not even read: that is where a big document died
         var skipInk = templates.values.contains { $0.attachment.map { isBig($0) } ?? false }
         let bigBook = skipInk
+        // 큰 배경 PDF가 하나뿐인 문서는 쪽을 하나씩 훑지 않고(수천 쪽을 도는 동안 앱이 죽은 적이 있음) 원본 PDF를 바로 복사합니다
+        let attachmentIDs = Set(templates.values.compactMap { $0.attachment })
+        if bigBook, attachmentIDs.count == 1, let only = attachmentIDs.first {
+            let u = attachmentURL(only)
+            ImportModel.crumb("문서 \(ImportModel.crumbDoc) · 큰 원본 PDF 복사")
+            stepHandler("큰 원본 PDF 복사 중 (\(pages.count)쪽)")
+            try? fm.removeItem(at: out)
+            do { try fm.copyItem(at: u, to: out) } catch {
+                r.notes.append("원본 PDF를 복사하지 못했습니다: \(error.localizedDescription)")
+                return r
+            }
+            r.notes.append("PDF가 너무 커서(\(ByteCountFormatter.string(fromByteCount: Int64((try? fm.attributesOfItem(atPath: u.path)[.size] as? Int) ?? 0), countStyle: .file))) 필기는 읽지 않고 원본 PDF만 가져옵니다. 쪽 구성(GoodNotes에서 추가·삭제한 쪽)은 반영되지 않을 수 있습니다.")
+            return finish(pages: pages.count, how: " (큰 원본 그대로)")
+        }
         stepHandler("필기 읽는 중")
         for (n, p) in pages.enumerated() {
             if shouldStop() { r.notes.append("사용자가 이 문서를 건너뛰었습니다 (\(n)/\(pages.count)쪽까지 진행)"); return r }
