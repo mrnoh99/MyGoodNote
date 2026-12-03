@@ -115,8 +115,7 @@ extension GoodNotesConverter {
                 bigID = a // a big PDF is never opened by PDFKit, whether the light reader could read it or not
                 if cgDocs[a] != nil {
                     if let pn = t.pdfPage, pn >= 1, pn <= cgPages[a] ?? 0 { idx = pn - 1 }
-                    // the page's size is asked of the PDF only when the template does not tell it (each such question walks a big PDF's page tree)
-                    if t.width <= 0 || t.height <= 0 { bigSize = cgDocs[a]?.page(at: idx + 1)?.getBoxRect(.cropBox) }
+                    // a big PDF is not asked for the page's size at all (reading its pages one by one is what brought the app down at page ~2300): the size only matters for the handwriting, which is not carried over
                 }
             }
             if bigID == nil, let a = t.attachment, let d = loadDoc(a) {
